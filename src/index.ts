@@ -25,6 +25,7 @@ import {
 } from './constants.ts';
 import { FighterAnimState, FighterRig } from './fighterRig.ts';
 import type { GestureEngine } from './gestureEngine.ts';
+import { RoomVoiceChat } from './voiceChat.ts';
 import { HandFingertipTrails } from './handTrails.ts';
 import { GameHUD } from './hud.ts';
 import { CombatParticles } from './particles.ts';
@@ -146,6 +147,7 @@ class PalmStrikeScript extends xb.Script {
   private net!: MultiplayerManager;
   private netSyncTimer = 0;
   private authClient!: AuthoritativeRoomClient;
+  private voiceChat!: RoomVoiceChat;
   private remoteRigs = new Map<string, FighterRig>();
   private remotePositions = new Map<string, THREE.Vector3>();
   private srvInputTimer = 0;
@@ -384,6 +386,10 @@ class PalmStrikeScript extends xb.Script {
       (srvSnap) => this.handleServerRoomSnapshot(srvSnap),
       (events) => this.handleServerEvents(events),
     );
+    this.voiceChat = new RoomVoiceChat(
+      (action, payload) => this.authClient.voiceRequest(action, payload),
+      () => this.pushHud(),
+    );
 
     // Free peer-to-peer WebRTC multiplayer engine (supports 1v1 & 2-8 player group arenas)
     this.net = new MultiplayerManager(
@@ -488,6 +494,31 @@ class PalmStrikeScript extends xb.Script {
         this.sound.unlock();
         void this.toggleCamera();
       },
+      onToggleVoiceChat: () => {
+        this.sound.unlock();
+        if (this.voiceChat.isJoined) {
+          this.voiceChat.toggleMute();
+          return;
+        }
+        const room = this.authClient.getSnapshot();
+        if (!room.connected || room.selfTeam === 'spectator') {
+          this.triggerCallout('JOIN A ROOM AS A FIGHTER TO USE VOICE');
+          return;
+        }
+        void this.voiceChat.join({
+          roomCode: room.roomCode,
+          selfId: room.selfId,
+          voiceToken: room.voiceToken,
+        }).catch((error) => {
+          this.triggerCallout(
+            error instanceof Error ? error.message.toUpperCase().slice(0, 42) : 'VOICE CHAT UNAVAILABLE',
+          );
+        });
+      },
+      onLeaveVoiceChat: () => {
+        void this.voiceChat.leave();
+      },
+      getVoiceChatState: () => this.voiceChat.getState(),
       onToggleMute: () => {
         this.sound.unlock();
         this.save.muted = !this.save.muted;
@@ -2794,6 +2825,7 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private leaveServerRoom(): void {
+    void this.voiceChat?.leave();
     this.authClient?.disconnect();
     this.clearRemoteRigs();
     if (this.mode === 'server_arena') {
@@ -2804,6 +2836,7 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private handleServerRoomSnapshot(srv: AuthRoomSnapshot): void {
+    if (!srv.connected && this.voiceChat?.isJoined) void this.voiceChat.leave();
     this.gamePack = srv.gamePack;
     if (srv.connected && srv.phase === 'fighting') {
       if (this.mode !== 'server_arena') {
