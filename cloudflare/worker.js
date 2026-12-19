@@ -54,6 +54,59 @@ function safePlayerId(value) {
     ? value.toLowerCase()
     : crypto.randomUUID();
 }
+function serializeRoomClient(conn) {
+  return {
+    id: conn.id,
+    playerId: conn.playerId,
+    name: conn.name,
+    styleId: conn.styleId,
+    spectator: conn.spectator,
+    voiceToken: conn.voiceToken,
+    voice: conn.voice || null,
+    messageWindowStartedAt: conn.messageWindowStartedAt,
+    messageCount: conn.messageCount,
+  };
+}
+async function callRealtimeSfu(env, path, method, body) {
+  const appId = String(env.REALTIME_SFU_APP_ID || "").trim();
+  const secret = String(env.REALTIME_SFU_BEARER_TOKEN || "").trim();
+  if (!appId || !secret) {
+    throw new Error("Voice chat is not configured on the room server yet.");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch("https://rtc.live.cloudflare.com/v1/apps/" +
+      encodeURIComponent(appId) + path, {
+        method,
+        headers: {
+          authorization: "Bearer " + secret,
+          "content-type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+  } finally {
+    clearTimeout(timeout);
+  }
+  let payload = {};
+  try { payload = await response.json(); } catch { /* handled below */ }
+  if (!response.ok || payload.errorCode || payload.errorDescription) {
+    const upstreamMessage = typeof payload.errorDescription === "string"
+      ? payload.errorDescription
+      : "Realtime voice service rejected the request.";
+    throw new Error(response.status >= 500 ? "Voice service is temporarily unavailable." : upstreamMessage);
+  }
+  return payload;
+}
+async function createRealtimeSession(env) {
+  const result = await callRealtimeSfu(env, "/sessions/new", "POST");
+  if (typeof result.sessionId !== "string" || !result.sessionId) {
+    throw new Error("Voice service did not create a media session.");
+  }
+  return result.sessionId;
+}
 function makeRoom(code, mode, gamePack, hostId) {
   return {
     code,
@@ -445,6 +498,7 @@ export class RoomHub extends DurableObject {
     this.env = env;
     this.room = null;
     this.tickTimer = null;
+    this.voiceJoinPromises = new Map();
     this.lastTickAt = 0;
     this.lastPersistAt = 0;
     this.ready = ctx.blockConcurrencyWhile(async () => {
@@ -515,6 +569,10 @@ export class RoomHub extends DurableObject {
     await this.ready;
     const url = new URL(request.url);
     if (url.pathname.startsWith("/_directory/")) return this.directoryFetch(request, url);
+    if (url.pathname.startsWith("/_voice/")) {
+      await this.restoreLiveConnections();
+      return this.voiceFetch(request, url);
+    }
     if (url.pathname !== "/ws/arena" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return json({ error: "Not found" }, 404);
     }
@@ -558,20 +616,14 @@ export class RoomHub extends DurableObject {
       styleId,
       messageWindowStartedAt: Date.now(),
       messageCount: 0,
+      voiceToken: crypto.randomUUID() + crypto.randomUUID(),
+      voice: null,
     };
     const room = this.room;
     const full = room.fighters.size >= maxFighters(room.mode);
     conn.spectator = spectate || full || room.phase === "fighting";
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({
-      id: conn.id,
-      playerId: conn.playerId,
-      name: conn.name,
-      styleId: conn.styleId,
-      spectator: conn.spectator,
-      messageWindowStartedAt: conn.messageWindowStartedAt,
-      messageCount: conn.messageCount,
-    });
+    server.serializeAttachment(serializeRoomClient(conn));
     room.clients.set(conn.id, conn);
 
     let team = "spectator";
@@ -583,7 +635,13 @@ export class RoomHub extends DurableObject {
     }
     if (!room.hostId) room.hostId = conn.id;
 
-    server.send(JSON.stringify({ type: "joined", selfId: conn.id, roomCode: room.code, team }));
+    server.send(JSON.stringify({
+      type: "joined",
+      selfId: conn.id,
+      roomCode: room.code,
+      team,
+      voiceToken: conn.voiceToken,
+    }));
     broadcastRoom(room);
     await this.persistRoom();
     await this.updateDirectory();
@@ -608,15 +666,7 @@ export class RoomHub extends DurableObject {
         : "";
     await this.handleMessage(conn, raw);
     try {
-      ws.serializeAttachment({
-        id: conn.id,
-        playerId: conn.playerId,
-        name: conn.name,
-        styleId: conn.styleId,
-        spectator: conn.spectator,
-        messageWindowStartedAt: conn.messageWindowStartedAt,
-        messageCount: conn.messageCount,
-      });
+      ws.serializeAttachment(serializeRoomClient(conn));
     } catch {
       // A closing socket no longer needs its attachment refreshed.
     }
@@ -648,6 +698,161 @@ export class RoomHub extends DurableObject {
     console.error("PalmStrike room socket error", error);
     try { ws.close(1011, "WebSocket error"); } catch { /* ignored */ }
     await this.webSocketClose(ws, 1011, "WebSocket error", false);
+  }
+
+  async voiceFetch(request, url) {
+    if (request.method !== "POST") return json({ error: "Voice operations require POST." }, 405);
+    if (!this.room || this.room.phase === "ended") return json({ error: "This room is no longer active." }, 409);
+    let body;
+    try { body = await request.json(); } catch { return json({ error: "Invalid voice request." }, 400); }
+    const playerId = typeof body.playerId === "string" ? body.playerId : "";
+    const token = typeof body.voiceToken === "string" ? body.voiceToken : "";
+    const conn = this.room.clients.get(playerId);
+    if (!conn || !conn.voiceToken || token !== conn.voiceToken) {
+      return json({ error: "Voice access is not authorized for this room member." }, 403);
+    }
+    if (conn.spectator) return json({ error: "Spectators cannot publish room voice." }, 403);
+    const action = url.pathname.slice("/_voice/".length);
+
+    try {
+      if (action === "join") {
+        let pending = this.voiceJoinPromises.get(conn.id);
+        if (!conn.voice && !pending) {
+          pending = (async () => {
+            const publisherSessionId = await createRealtimeSession(this.env);
+            const subscriberSessionId = await createRealtimeSession(this.env);
+            conn.voice = {
+              publisherSessionId,
+              subscriberSessionId,
+              published: false,
+            };
+            try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+            return conn.voice;
+          })();
+          this.voiceJoinPromises.set(conn.id, pending);
+        }
+        if (pending) {
+          try { await pending; } finally { this.voiceJoinPromises.delete(conn.id); }
+        }
+        if (!conn.voice) return json({ error: "Could not create voice sessions." }, 503);
+        return json({
+          ok: true,
+          publisherSessionId: conn.voice.publisherSessionId,
+          subscriberSessionId: conn.voice.subscriberSessionId,
+        });
+      }
+
+      if (!conn.voice) return json({ error: "Join room voice before using this operation." }, 409);
+
+      if (action === "publish") {
+        if (conn.voice.published) return json({ error: "Your microphone is already published." }, 409);
+        const mid = typeof body.mid === "string" ? body.mid : "";
+        const description = body.sessionDescription;
+        if (!mid || !description || description.type !== "offer" || typeof description.sdp !== "string" || !description.sdp) {
+          return json({ error: "A valid microphone offer and media-section ID are required." }, 400);
+        }
+        const result = await callRealtimeSfu(
+          this.env,
+          "/sessions/" + encodeURIComponent(conn.voice.publisherSessionId) + "/tracks/new",
+          "POST",
+          {
+            sessionDescription: description,
+            tracks: [{ location: "local", mid, trackName: "mic" }],
+          },
+        );
+        const track = Array.isArray(result.tracks) ? result.tracks[0] : null;
+        if (!result.sessionDescription || result.sessionDescription.type !== "answer" ||
+          typeof result.sessionDescription.sdp !== "string" || !track ||
+          track.errorCode || track.errorDescription) {
+          throw new Error("Voice service could not publish your microphone.");
+        }
+        conn.voice.published = true;
+        try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+        return json({ sessionDescription: result.sessionDescription, tracks: result.tracks });
+      }
+
+      if (action === "participants") {
+        const participants = Array.from(this.room.clients.values())
+          .filter((member) => member.id !== conn.id && !member.spectator && member.voice?.published === true)
+          .map((member) => ({
+            playerId: member.id,
+            name: member.name,
+            publisherSessionId: member.voice.publisherSessionId,
+          }));
+        return json({ participants });
+      }
+
+      if (action === "subscribe") {
+        const requested = Array.isArray(body.publishers) ? body.publishers.slice(0, 7) : [];
+        const available = Array.from(this.room.clients.values())
+          .filter((member) => member.id !== conn.id && !member.spectator && member.voice?.published === true);
+        const selected = requested.flatMap((item) => {
+          if (!item || typeof item.playerId !== "string" || typeof item.publisherSessionId !== "string") return [];
+          const match = available.find((member) =>
+            member.id === item.playerId && member.voice.publisherSessionId === item.publisherSessionId
+          );
+          return match ? [{ playerId: match.id, name: match.name, publisherSessionId: match.voice.publisherSessionId }] : [];
+        });
+        if (selected.length === 0) {
+          return json({ tracks: [], requiresImmediateRenegotiation: false });
+        }
+        const result = await callRealtimeSfu(
+          this.env,
+          "/sessions/" + encodeURIComponent(conn.voice.subscriberSessionId) + "/tracks/new",
+          "POST",
+          {
+            tracks: selected.map((member) => ({
+              location: "remote",
+              sessionId: member.publisherSessionId,
+              trackName: "mic",
+            })),
+          },
+        );
+        if (!Array.isArray(result.tracks) || result.tracks.length !== selected.length) {
+          throw new Error("Voice service returned an incomplete room subscription.");
+        }
+        const tracks = result.tracks.map((track, index) => {
+          if (track.errorCode || track.errorDescription || typeof track.mid !== "string") {
+            throw new Error("Voice service could not subscribe to a room microphone.");
+          }
+          return {
+            mid: track.mid,
+            sessionId: typeof track.sessionId === "string" ? track.sessionId : selected[index].publisherSessionId,
+            playerId: selected[index].playerId,
+            name: selected[index].name,
+          };
+        });
+        return json({
+          tracks,
+          requiresImmediateRenegotiation: result.requiresImmediateRenegotiation === true,
+          sessionDescription: result.sessionDescription || null,
+        });
+      }
+
+      if (action === "renegotiate") {
+        const description = body.sessionDescription;
+        if (!description || description.type !== "answer" || typeof description.sdp !== "string" || !description.sdp) {
+          return json({ error: "A valid voice answer is required." }, 400);
+        }
+        await callRealtimeSfu(
+          this.env,
+          "/sessions/" + encodeURIComponent(conn.voice.subscriberSessionId) + "/renegotiate",
+          "PUT",
+          { sessionDescription: description },
+        );
+        return json({ ok: true });
+      }
+
+      if (action === "leave") {
+        conn.voice = null;
+        try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+        return json({ ok: true });
+      }
+      return json({ error: "Unknown voice operation." }, 404);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Voice service request failed.";
+      return json({ error: message.slice(0, 220) }, 503);
+    }
   }
 
   async directoryFetch(request, url) {
@@ -980,7 +1185,7 @@ export class RoomHub extends DurableObject {
 function addCors(request, response) {
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", "*");
-  headers.set("access-control-allow-methods", "GET, OPTIONS");
+  headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
   headers.set("access-control-allow-headers", "Content-Type");
   headers.set("cache-control", "no-store");
   return new Response(response.body, { status: response.status, headers });
@@ -994,7 +1199,7 @@ export default {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-methods": "GET, POST, OPTIONS",
           "access-control-allow-headers": "Content-Type",
           "access-control-max-age": "86400",
         },
@@ -1015,6 +1220,21 @@ export default {
       const target = new URL("https://internal/_directory/leaderboard");
       target.searchParams.set("limit", url.searchParams.get("limit") || "10");
       return addCors(request, await directory.fetch(new Request(target)));
+    }
+    if (url.pathname.startsWith("/api/voice/") && request.method === "POST") {
+      const parts = url.pathname.split("/");
+      const code = (parts[3] || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+      const action = parts[4] || "";
+      if (!/^[A-Z0-9]{6}$/.test(code) || !/^(join|publish|participants|subscribe|renegotiate|leave)$/.test(action)) {
+        return addCors(request, json({ error: "Unknown voice room operation." }, 404));
+      }
+      const body = await request.text();
+      const target = new Request("https://internal/_voice/" + action, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      return addCors(request, await env.ROOMS.getByName(code).fetch(target));
     }
     if (url.pathname === "/ws/arena" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       let action = url.searchParams.get("action");
