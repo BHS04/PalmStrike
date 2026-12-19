@@ -2177,6 +2177,9 @@ export class GameHUD {
       if (this.tutorialOpen) {
         this.renderTutorial();
       }
+      if (this.settingsOpen) {
+        this.renderSettings();
+      }
       return;
     }
 
