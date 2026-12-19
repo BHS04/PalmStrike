@@ -49,6 +49,11 @@ function safeName(value) {
 function safeStyle(value) {
   return typeof value === "string" && /^[a-z0-9_-]{1,24}$/i.test(value) ? value : "boxing";
 }
+function safePlayerId(value) {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : crypto.randomUUID();
+}
 function makeRoom(code, mode, gamePack, hostId) {
   return {
     code,
@@ -61,6 +66,9 @@ function makeRoom(code, mode, gamePack, hostId) {
     blueScore: 0,
     winnerText: "",
     nextEventId: 1,
+    matchId: "",
+    matchStartedAt: 0,
+    matchRecorded: false,
     fighters: new Map(),
     clients: new Map(),
     events: [],
@@ -105,6 +113,7 @@ function assignSpawns(room) {
 function makeFighter(conn, team) {
   return {
     id: conn.id,
+    playerId: conn.playerId,
     name: conn.name,
     styleId: conn.styleId,
     team,
@@ -182,6 +191,9 @@ function serializeRoom(room) {
     blueScore: room.blueScore,
     winnerText: room.winnerText,
     nextEventId: room.nextEventId,
+    matchId: room.matchId || "",
+    matchStartedAt: room.matchStartedAt || 0,
+    matchRecorded: room.matchRecorded === true,
     fighters: Array.from(room.fighters.values()),
     events: room.events,
   };
@@ -189,6 +201,9 @@ function serializeRoom(room) {
 function restoreRoom(data) {
   return {
     ...data,
+    matchId: data.matchId || "",
+    matchStartedAt: data.matchStartedAt || 0,
+    matchRecorded: data.matchRecorded === true,
     fighters: new Map((data.fighters || []).map((fighter) => [fighter.id, fighter])),
     clients: new Map(),
     events: Array.isArray(data.events) ? data.events : [],
@@ -435,6 +450,9 @@ export class RoomHub extends DurableObject {
     this.ready = ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_state (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
       ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_directory (code TEXT PRIMARY KEY, mode TEXT NOT NULL, game_pack TEXT NOT NULL, players INTEGER NOT NULL, max_players INTEGER NOT NULL, spectators INTEGER NOT NULL, phase TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_match_history (match_id TEXT PRIMARY KEY, room_code TEXT NOT NULL, mode TEXT NOT NULL, game_pack TEXT NOT NULL, winner_team TEXT NOT NULL, duration_seconds INTEGER NOT NULL, ended_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_player_stats (player_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_match_players (match_id TEXT NOT NULL, player_id TEXT NOT NULL, display_name TEXT NOT NULL, team TEXT NOT NULL, outcome TEXT NOT NULL, kills INTEGER NOT NULL, deaths INTEGER NOT NULL, PRIMARY KEY (match_id, player_id))");
       const row = ctx.storage.sql.exec("SELECT data FROM room_state WHERE id = ?", "room").toArray()[0];
       if (row && typeof row.data === "string") {
         try {
@@ -467,6 +485,7 @@ export class RoomHub extends DurableObject {
     const gamePack = validPack(url.searchParams.get("gamePack")) ? url.searchParams.get("gamePack") : "hand_combat";
     const name = safeName(url.searchParams.get("name"));
     const styleId = safeStyle(url.searchParams.get("styleId"));
+    const playerId = safePlayerId(url.searchParams.get("playerId"));
     const spectate = url.searchParams.get("spectate") === "1";
 
     const pair = new WebSocketPair();
@@ -503,6 +522,7 @@ export class RoomHub extends DurableObject {
       id: "p_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
       ws: server,
       spectator: false,
+      playerId,
       name,
       styleId,
       messageWindowStartedAt: Date.now(),
@@ -542,6 +562,52 @@ export class RoomHub extends DurableObject {
       this.ctx.storage.sql.exec("DELETE FROM room_directory WHERE updated_at < ?", Date.now() - 2 * 60 * 60 * 1000);
       const rows = this.ctx.storage.sql.exec("SELECT code, mode, game_pack AS gamePack, players, max_players AS maxPlayers, spectators, phase FROM room_directory ORDER BY updated_at DESC LIMIT 100").toArray();
       return json({ rooms: rows });
+    }
+    if (url.pathname === "/_directory/leaderboard" && request.method === "GET") {
+      const requested = Number(url.searchParams.get("limit") || 10);
+      const limit = Number.isFinite(requested) ? Math.max(1, Math.min(25, Math.floor(requested))) : 10;
+      const rows = this.ctx.storage.sql.exec(
+        "SELECT display_name AS name, wins, losses, draws, matches, kills, deaths, ROUND(CASE WHEN matches > 0 THEN 100.0 * wins / matches ELSE 0 END, 1) AS winRate FROM ps_player_stats WHERE matches > 0 ORDER BY wins DESC, winRate DESC, kills DESC, matches ASC, display_name COLLATE NOCASE ASC LIMIT ?",
+        limit,
+      ).toArray();
+      return json({ leaderboard: rows.map((row, index) => ({ rank: index + 1, ...row })) });
+    }
+    if (url.pathname === "/_directory/record-match" && request.method === "POST") {
+      const match = await request.json();
+      if (!match || typeof match.matchId !== "string" || !Array.isArray(match.players) || match.players.length < 2 || match.players.length > 8) {
+        return json({ error: "Invalid match record." }, 400);
+      }
+      const stored = this.ctx.storage.transactionSync(() => {
+        const inserted = this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO ps_match_history (match_id, room_code, mode, game_pack, winner_team, duration_seconds, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING match_id",
+          match.matchId.slice(0, 64),
+          String(match.roomCode || "").slice(0, 6),
+          String(match.mode || "4v4").slice(0, 8),
+          String(match.gamePack || "hand_combat").slice(0, 32),
+          String(match.winnerTeam || "draw").slice(0, 8),
+          Math.max(0, Math.min(3600, Number(match.durationSeconds) || 0)),
+          Date.now(),
+        ).toArray();
+        if (inserted.length === 0) return false;
+        for (const player of match.players) {
+          const playerId = safePlayerId(player.playerId);
+          const displayName = safeName(player.name);
+          const outcome = player.outcome === "win" || player.outcome === "loss" ? player.outcome : "draw";
+          const kills = Math.max(0, Math.min(1000, Math.floor(Number(player.kills) || 0)));
+          const deaths = Math.max(0, Math.min(1000, Math.floor(Number(player.deaths) || 0)));
+          this.ctx.storage.sql.exec(
+            "INSERT INTO ps_player_stats (player_id, display_name, wins, losses, draws, matches, kills, deaths, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(player_id) DO UPDATE SET display_name=excluded.display_name, wins=ps_player_stats.wins+excluded.wins, losses=ps_player_stats.losses+excluded.losses, draws=ps_player_stats.draws+excluded.draws, matches=ps_player_stats.matches+1, kills=ps_player_stats.kills+excluded.kills, deaths=ps_player_stats.deaths+excluded.deaths, updated_at=excluded.updated_at",
+            playerId, displayName, outcome === "win" ? 1 : 0, outcome === "loss" ? 1 : 0, outcome === "draw" ? 1 : 0, kills, deaths, Date.now(),
+          );
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO ps_match_players (match_id, player_id, display_name, team, outcome, kills, deaths) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            String(match.matchId).slice(0, 64), playerId, displayName,
+            String(player.team || "ffa").slice(0, 12), outcome, kills, deaths,
+          );
+        }
+        return true;
+      });
+      return json({ ok: true, stored });
     }
     if (url.pathname === "/_directory/upsert" && request.method === "POST") {
       const summary = await request.json();
@@ -676,6 +742,9 @@ export class RoomHub extends DurableObject {
       room.winnerText = "";
       room.roundTimer = room.mode === "1v1" ? 99 : 120;
       room.events = [];
+      room.matchId = crypto.randomUUID();
+      room.matchStartedAt = Date.now();
+      room.matchRecorded = false;
       for (const fighter of room.fighters.values()) resetFighter(fighter);
       assignSpawns(room);
       this.startSimulation();
@@ -720,6 +789,58 @@ export class RoomHub extends DurableObject {
     this.tickTimer = setInterval(() => { void this.simulationTick(); }, 50);
   }
 
+  async recordMatch(room) {
+    const fighters = Array.from(room.fighters.values());
+    if (fighters.length < 2) return false;
+    let winnerTeam = "draw";
+    let winnerPlayerId = "";
+    if (room.mode === "royale") {
+      const ranking = [...fighters].sort((a, b) => b.kills - a.kills || b.hp - a.hp);
+      winnerPlayerId = ranking[0]?.playerId || "";
+      winnerTeam = winnerPlayerId ? "ffa" : "draw";
+    } else if (room.redScore > room.blueScore) {
+      winnerTeam = "red";
+    } else if (room.blueScore > room.redScore) {
+      winnerTeam = "blue";
+    }
+    const durationSeconds = Math.max(0, Math.floor((Date.now() - (room.matchStartedAt || Date.now())) / 1000));
+    const players = fighters.map((fighter) => {
+      const won = room.mode === "royale"
+        ? fighter.playerId === winnerPlayerId
+        : winnerTeam !== "draw" && fighter.team === winnerTeam;
+      return {
+        playerId: fighter.playerId,
+        name: fighter.name,
+        team: fighter.team,
+        kills: fighter.kills,
+        deaths: fighter.deaths,
+        outcome: winnerTeam === "draw" ? "draw" : won ? "win" : "loss",
+      };
+    });
+    const directory = this.env.ROOMS.getByName("__directory__");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const response = await directory.fetch(new Request("https://internal/_directory/record-match", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            matchId: room.matchId || crypto.randomUUID(),
+            roomCode: room.code,
+            mode: room.mode,
+            gamePack: room.gamePack,
+            winnerTeam,
+            durationSeconds,
+            players,
+          }),
+        }));
+        if (response.ok) return true;
+      } catch (error) {
+        if (attempt === 2) console.error("PalmStrike match history write failed", error);
+      }
+    }
+    return false;
+  }
+
   async simulationTick() {
     const room = this.room;
     if (!room || room.phase !== "fighting") {
@@ -731,6 +852,9 @@ export class RoomHub extends DurableObject {
     const dt = Math.max(0.001, Math.min(0.1, (now - this.lastTickAt) / 1000));
     this.lastTickAt = now;
     stepRoom(room, dt);
+    if (room.phase === "ended" && !room.matchRecorded) {
+      room.matchRecorded = await this.recordMatch(room);
+    }
     broadcastRoom(room);
     if (room.phase !== "fighting") {
       if (this.tickTimer !== null) clearInterval(this.tickTimer);
@@ -779,6 +903,12 @@ export default {
     if (url.pathname === "/api/rooms" && request.method === "GET") {
       const directory = env.ROOMS.getByName("__directory__");
       return addCors(request, await directory.fetch(new Request("https://internal/_directory/list")));
+    }
+    if (url.pathname === "/api/leaderboard" && request.method === "GET") {
+      const directory = env.ROOMS.getByName("__directory__");
+      const target = new URL("https://internal/_directory/leaderboard");
+      target.searchParams.set("limit", url.searchParams.get("limit") || "10");
+      return addCors(request, await directory.fetch(new Request(target)));
     }
     if (url.pathname === "/ws/arena" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       let action = url.searchParams.get("action");
