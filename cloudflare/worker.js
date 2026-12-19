@@ -725,6 +725,7 @@ export class RoomHub extends DurableObject {
               publisherSessionId,
               subscriberSessionId,
               published: false,
+              subscriptions: [],
             };
             try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
             return conn.voice;
@@ -822,11 +823,49 @@ export class RoomHub extends DurableObject {
             name: selected[index].name,
           };
         });
+        conn.voice.subscriptions = Array.from(new Map([
+          ...(conn.voice.subscriptions || []).map((track) => [track.playerId, track]),
+          ...tracks.map((track) => [track.playerId, track]),
+        ]).values());
+        try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
         return json({
           tracks,
           requiresImmediateRenegotiation: result.requiresImmediateRenegotiation === true,
           sessionDescription: result.sessionDescription || null,
         });
+      }
+
+      if (action === "unsubscribe") {
+        const publisherIds = new Set(
+          Array.isArray(body.publisherIds)
+            ? body.publisherIds.filter((value) => typeof value === "string").slice(0, 8)
+            : [],
+        );
+        const removing = (conn.voice.subscriptions || []).filter((track) =>
+          publisherIds.has(track.playerId)
+        );
+        if (removing.length > 0) {
+          const result = await callRealtimeSfu(
+            this.env,
+            "/sessions/" + encodeURIComponent(conn.voice.subscriberSessionId) + "/tracks/close",
+            "PUT",
+            {
+              force: true,
+              tracks: removing.map((track) => ({ mid: track.mid })),
+            },
+          );
+          if (Array.isArray(result.tracks) && result.tracks.some((track) =>
+            track && (track.errorCode || track.errorDescription) &&
+            track.errorCode !== "close_track_error"
+          )) {
+            throw new Error("Voice service could not close a departed participant's audio.");
+          }
+          conn.voice.subscriptions = (conn.voice.subscriptions || []).filter((track) =>
+            !publisherIds.has(track.playerId)
+          );
+          try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+        }
+        return json({ ok: true, removed: removing.length });
       }
 
       if (action === "renegotiate") {
@@ -1225,7 +1264,7 @@ export default {
       const parts = url.pathname.split("/");
       const code = (parts[3] || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
       const action = parts[4] || "";
-      if (!/^[A-Z0-9]{6}$/.test(code) || !/^(join|publish|participants|subscribe|renegotiate|leave)$/.test(action)) {
+      if (!/^[A-Z0-9]{6}$/.test(code) || !/^(join|publish|participants|subscribe|unsubscribe|renegotiate|leave)$/.test(action)) {
         return addCors(request, json({ error: "Unknown voice room operation." }, 404));
       }
       const body = await request.text();
