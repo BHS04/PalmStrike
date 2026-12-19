@@ -78,6 +78,33 @@ export interface AuthoritativeInputPayload {
   strongGuard: boolean;
 }
 
+export interface AuthLeaderboardRow {
+  rank: number;
+  name: string;
+  wins: number;
+  losses: number;
+  draws: number;
+  matches: number;
+  kills: number;
+  deaths: number;
+  winRate: number;
+}
+
+function getStablePlayerId(): string {
+  const key = 'palmstrike.player-id';
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing)) return existing;
+    const created = crypto.randomUUID();
+    localStorage.setItem(key, created);
+    return created;
+  } catch {
+    return crypto.randomUUID();
+  }
+}
+
+const PLAYER_ID = getStablePlayerId();
+
 const ARENA_BASE_URL = (() => {
   const configured =
     (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
@@ -151,6 +178,18 @@ export class AuthoritativeRoomClient {
     }
   }
 
+  public async listLeaderboard(limit = 10): Promise<AuthLeaderboardRow[]> {
+    try {
+      const query = new URLSearchParams({ limit: String(Math.max(1, Math.min(25, limit))) });
+      const res = await fetch(ARENA_BASE_URL + '/api/leaderboard?' + query.toString());
+      if (!res.ok) return [];
+      const data = (await res.json()) as { leaderboard?: AuthLeaderboardRow[] };
+      return Array.isArray(data.leaderboard) ? data.leaderboard : [];
+    } catch {
+      return [];
+    }
+  }
+
   private getWsEndpoint(opts: {
     action: 'create' | 'join';
     roomCode?: string;
@@ -166,6 +205,7 @@ export class AuthoritativeRoomClient {
     url.searchParams.set('gamePack', opts.gamePack);
     url.searchParams.set('name', opts.name || 'Fighter');
     url.searchParams.set('styleId', opts.styleId);
+    url.searchParams.set('playerId', PLAYER_ID);
     if (opts.action === 'join' && opts.roomCode) url.searchParams.set('room', opts.roomCode);
     if (opts.spectate) url.searchParams.set('spectate', '1');
     return url.toString();
