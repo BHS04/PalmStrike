@@ -102,7 +102,7 @@ export class OnlineRoomModal {
         <div class="ps-studio-head">
           <div>
             <h2 class="ps-studio-title">Multiplayer Arena &middot; Up to 8 Fighters + Spectators</h2>
-            <p class="ps-studio-sub">Switch between Authoritative Room Servers (1v1, 4v4 Team Battle, Battle Royale) and Direct P2P WebRTC.</p>
+            <p class="ps-studio-sub">Create a 4v4 room for up to 8 active fighters, or choose 1v1 / Battle Royale. Join before the match starts to fight; late arrivals spectate.</p>
           </div>
           <button class="ps-tut-close" id="ps-net-close">Close</button>
         </div>
@@ -129,13 +129,13 @@ export class OnlineRoomModal {
           </div>
 
           <div class="ps-vrm-actions" style="margin-bottom:10px;">
-            <button class="ps-btn-primary" id="ps-srv-create">Create Independent Room</button>
+            <button class="ps-btn-primary" id="ps-srv-create">Create Room</button>
             <button class="ps-btn-secondary" id="ps-srv-refresh">Refresh Rooms</button>
           </div>
 
           <div class="ps-net-input-row">
             <input class="ps-net-code-input" id="ps-srv-join-code" maxlength="6" placeholder="ROOM" autocomplete="off" />
-            <button class="ps-btn-primary" id="ps-srv-join">Join Fight</button>
+            <button class="ps-btn-primary" id="ps-srv-join">Join Room</button>
             <button class="ps-btn-secondary" id="ps-srv-watch">Spectate</button>
           </div>
 
@@ -539,8 +539,15 @@ export class OnlineRoomModal {
       this.nameInputEl.value = snap.onlineLocalName;
     }
 
-    // Server panel rendering
+    // Once the authoritative room starts, close the lobby for every connected
+    // client (including spectators) so the arena is visible immediately.
     const srv = snap.serverRoom;
+    if (this.archTab === 'server' && srv?.connected && srv.phase === 'fighting') {
+      this.close();
+      return;
+    }
+
+    // Server panel rendering
     if (this.archTab === 'server') {
       const srvConnected = !!srv?.connected;
       this.statusPillEl.textContent = srvConnected
@@ -559,10 +566,15 @@ export class OnlineRoomModal {
           'hidden',
           srv.mode !== '4v4' || srv.selfTeam === 'spectator' || srv.phase !== 'lobby',
         );
-        this.srvStartBtn.classList.toggle(
-          'hidden',
-          srv.selfId !== srv.hostId || srv.phase === 'fighting',
-        );
+        const canHostStart = srv.selfId === srv.hostId && srv.phase === 'lobby';
+        const waitingForFighter = srv.fighters.length < 2;
+        this.srvStartBtn.classList.toggle('hidden', !canHostStart);
+        this.srvStartBtn.disabled = waitingForFighter;
+        this.srvStartBtn.textContent = waitingForFighter
+          ? 'Waiting for another fighter'
+          : srv.mode === '4v4'
+            ? 'Start 4v4 Match'
+            : 'Start Match';
         this.srvRosterListEl.innerHTML = '';
         for (const f of srv.fighters) {
           const row = document.createElement('div');

@@ -138,19 +138,19 @@ function assignSpawns(room: ArenaRoom): void {
   reds.forEach((f, idx) => {
     const spread = (idx - (reds.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = 2.4;
+    f.z = 0.9;
     f.yaw = Math.PI;
   });
   blues.forEach((f, idx) => {
     const spread = (idx - (blues.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = -2.4;
+    f.z = -0.9;
     f.yaw = 0;
   });
   ffas.forEach((f, idx) => {
     const angle = (idx / Math.max(1, ffas.length)) * Math.PI * 2;
-    f.x = Math.sin(angle) * 2.8;
-    f.z = Math.cos(angle) * 2.8;
+    f.x = Math.sin(angle) * 2.05;
+    f.z = Math.cos(angle) * 2.05;
     f.yaw = Math.atan2(-f.x, -f.z);
   });
 }
@@ -269,8 +269,8 @@ function stepRoom(room: ArenaRoom, dt: number): void {
           f.hp = f.maxHp;
           f.guard = 0;
           f.chi = Math.min(100, f.chi + 20);
-          f.x = (Math.random() - 0.5) * 3.0;
-          f.z = f.team === 'red' ? 2.6 : f.team === 'blue' ? -2.6 : 0;
+          f.x = (Math.random() - 0.5) * 0.8;
+          f.z = f.team === 'red' ? 0.9 : f.team === 'blue' ? -0.9 : 0;
         }
       }
       continue;
@@ -645,7 +645,8 @@ async function main(): Promise<void> {
         }
 
         const cap = maxFightersForMode(room.mode);
-        const asSpectator = !!msg.spectate || room.fighters.size >= cap;
+        const asSpectator =
+          !!msg.spectate || room.fighters.size >= cap || room.phase === 'fighting';
         conn.roomCode = room.code;
         conn.spectator = asSpectator;
         room.clients.set(conn.id, conn);
@@ -682,7 +683,7 @@ async function main(): Promise<void> {
             inputZ: 0,
           };
           room.fighters.set(conn.id, fighter);
-          if (room.phase === 'lobby') assignSpawns(room);
+          if (room.phase !== 'fighting') assignSpawns(room);
         }
 
         ws.send(
@@ -731,7 +732,14 @@ async function main(): Promise<void> {
         return;
       }
 
-      if (msg.type === 'start_match' && conn.id === room.hostId) {
+      if (msg.type === 'start_match' && conn.id === room.hostId && room.phase === 'lobby') {
+        if (room.fighters.size < 2) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            message: 'At least two fighters must join before the match can start.',
+          }));
+          return;
+        }
         room.phase = 'fighting';
         room.redScore = 0;
         room.blueScore = 0;
