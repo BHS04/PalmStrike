@@ -101,8 +101,8 @@ export class OnlineRoomModal {
       <div class="ps-studio-card" role="dialog" aria-label="Online Arena Rooms">
         <div class="ps-studio-head">
           <div>
-            <h2 class="ps-studio-title">Multiplayer Arena &middot; Up to 8 Fighters + Spectators</h2>
-            <p class="ps-studio-sub">Create a 4v4 room for up to 8 active fighters, or choose 1v1 / Battle Royale. Join before the match starts to fight; late arrivals spectate.</p>
+            <h2 class="ps-studio-title">Multiplayer Arena &middot; 8 Fighters at Once</h2>
+            <p class="ps-studio-sub">Server rooms support up to 8 active fighters. Create 4v4 for group play, or choose 1v1 / Battle Royale. Join before a match starts to fight; late arrivals spectate.</p>
           </div>
           <button class="ps-tut-close" id="ps-net-close">Close</button>
         </div>
@@ -194,7 +194,7 @@ export class OnlineRoomModal {
               <button class="ps-btn-primary" id="ps-net-create">Create 6-Char P2P Room</button>
             </div>
             <p class="ps-studio-note" style="margin:0 0 8px;">
-              Up to ${MAX_ROOM_PLAYERS} peers in same-browser tabs or with Invite Tokens. For 4v4 Team Battles &amp; server authority, use the Authoritative Room Server tab.
+              Up to ${MAX_ROOM_PLAYERS} people can join a P2P room, but only the host and one challenger fight at a time. Choose Server Rooms for simultaneous 4v4 or 8-player Battle Royale.
             </p>
             <details class="ps-net-details" id="ps-net-host-manual">
               <summary>Cross-Device Manual Invite / Answer (No Server)</summary>
@@ -539,8 +539,7 @@ export class OnlineRoomModal {
       this.nameInputEl.value = snap.onlineLocalName;
     }
 
-    // Once the authoritative room starts, close the lobby for every connected
-    // client (including spectators) so the arena is visible immediately.
+    // Close the lobby for every connected client when the authoritative match starts.
     const srv = snap.serverRoom;
     if (this.archTab === 'server' && srv?.connected && srv.phase === 'fighting') {
       this.close();

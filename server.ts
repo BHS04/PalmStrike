@@ -81,6 +81,8 @@ interface ClientConn {
   spectator: boolean;
   name: string;
   styleId: string;
+  messageWindowStartedAt: number;
+  messageCount: number;
 }
 
 interface ArenaRoom {
@@ -518,7 +520,7 @@ function resolveAuthoritativeHit(
 
 async function main(): Promise<void> {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '32kb' }));
 
   const rooms = new Map<string, ArenaRoom>();
   let clientSeq = 1;
@@ -547,7 +549,12 @@ async function main(): Promise<void> {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/arena' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws/arena',
+    maxPayload: 16 * 1024,
+    perMessageDeflate: false,
+  });
 
   const detachClient = (conn: ClientConn) => {
     if (!conn.roomCode) return;
@@ -578,9 +585,23 @@ async function main(): Promise<void> {
       spectator: false,
       name: 'Fighter',
       styleId: 'boxing',
+      messageWindowStartedAt: Date.now(),
+      messageCount: 0,
     };
 
     ws.on('message', (raw) => {
+      const now = Date.now();
+      if (now - conn.messageWindowStartedAt >= 1000) {
+        conn.messageWindowStartedAt = now;
+        conn.messageCount = 0;
+      }
+      conn.messageCount += 1;
+      if (conn.messageCount > 90) {
+        ws.close(1008, 'Message rate limit exceeded');
+        detachClient(conn);
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -606,11 +627,14 @@ async function main(): Promise<void> {
           msg.gamePack === 'sorcery_clash'
             ? msg.gamePack
             : 'hand_combat';
-        conn.name =
-          typeof msg.name === 'string' && msg.name.trim()
-            ? msg.name.trim().slice(0, 18)
-            : 'Fighter';
-        conn.styleId = typeof msg.styleId === 'string' ? msg.styleId : 'boxing';
+        const requestedName = typeof msg.name === 'string'
+          ? msg.name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim()
+          : '';
+        conn.name = requestedName ? requestedName.slice(0, 18) : 'Fighter';
+        conn.styleId =
+          typeof msg.styleId === 'string' && /^[a-z0-9_-]{1,24}$/i.test(msg.styleId)
+            ? msg.styleId
+            : 'boxing';
 
         let room: ArenaRoom | undefined;
         if (msg.type === 'create_room') {
@@ -645,8 +669,7 @@ async function main(): Promise<void> {
         }
 
         const cap = maxFightersForMode(room.mode);
-        const asSpectator =
-          !!msg.spectate || room.fighters.size >= cap || room.phase === 'fighting';
+        const asSpectator = !!msg.spectate || room.fighters.size >= cap || room.phase === 'fighting';
         conn.roomCode = room.code;
         conn.spectator = asSpectator;
         room.clients.set(conn.id, conn);
@@ -757,13 +780,13 @@ async function main(): Promise<void> {
       if (msg.type === 'input' && !conn.spectator && room.phase === 'fighting') {
         const f = room.fighters.get(conn.id);
         if (!f || f.ko) return;
-        const mx = typeof msg.moveX === 'number' ? msg.moveX : 0;
-        const mz = typeof msg.moveZ === 'number' ? msg.moveZ : 0;
+        const mx = typeof msg.moveX === 'number' && Number.isFinite(msg.moveX) ? msg.moveX : 0;
+        const mz = typeof msg.moveZ === 'number' && Number.isFinite(msg.moveZ) ? msg.moveZ : 0;
         f.inputX = Math.max(-1, Math.min(1, mx));
         f.inputZ = Math.max(-1, Math.min(1, mz));
 
-        const nextBlock = !!msg.blocking;
-        const nextGuard = !!msg.strongGuard;
+        const nextBlock = msg.blocking === true;
+        const nextGuard = msg.strongGuard === true;
         if ((nextBlock && !f.blocking) || (nextGuard && !f.strongGuard)) {
           f.parryTimer = 0.24;
         }
@@ -772,14 +795,14 @@ async function main(): Promise<void> {
 
         const action = typeof msg.action === 'string' ? msg.action : 'none';
         if (
-          msg.pressed &&
+          msg.pressed === true &&
           action !== 'none' &&
           action !== 'block' &&
           action !== 'strong_guard' &&
           f.move === 'none' &&
           f.hitstunTimer <= 0
         ) {
-          const spec = MOVE_SPECS[action];
+          const spec = Object.hasOwn(MOVE_SPECS, action) ? MOVE_SPECS[action] : undefined;
           if (!spec) return;
           if (action === 'special' && f.chi < 100) return;
           if (action === 'special') f.chi = 0;
