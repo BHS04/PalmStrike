@@ -1,0 +1,763 @@
+import {
+  FilesetResolver,
+  HandLandmarker,
+  NormalizedLandmark,
+} from '@mediapipe/tasks-vision';
+import { clampCalibration, DEFAULT_CALIBRATION } from './storage.ts';
+import {
+  CameraStatus,
+  GestureCalibration,
+  GestureSnapshot,
+  HandPose,
+  MoveType,
+} from './types.ts';
+
+interface HandHistory {
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  time: number;
+}
+
+const HAND_CONNECTIONS: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+const MODEL_CDN =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const WASM_CDN =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm';
+
+export class GestureEngine {
+  private video: HTMLVideoElement;
+  private pipCanvas: HTMLCanvasElement | null = null;
+  private pipCtx: CanvasRenderingContext2D | null = null;
+  private landmarker: HandLandmarker | null = null;
+  private stream: MediaStream | null = null;
+  private status: CameraStatus = 'off';
+  private pollTimer: number | null = null;
+  private lastVideoTime = -1;
+  private sensitivity = 1.0;
+  private calibration: GestureCalibration = { ...DEFAULT_CALIBRATION };
+  private calibrationOverlay = false;
+  private lumaCanvas: HTMLCanvasElement;
+  private lumaCtx: CanvasRenderingContext2D | null;
+  private lastLumaSampleMs = 0;
+  private frameLuma = 0.5;
+  private startGeneration = 0;
+
+  private prevHands = new Map<'Left' | 'Right', HandHistory>();
+  private lastPunchTime = 0;
+  private holdLabel = '';
+  private holdLabelUntil = 0;
+  private lastSnapshot: GestureSnapshot = {
+    move: MoveType.NONE,
+    label: 'Camera Off',
+    leftSpeed: 0,
+    rightSpeed: 0,
+    leftPower: 0,
+    rightPower: 0,
+    leftPose: 'none',
+    rightPose: 'none',
+    leftCurlRatio: 0,
+    rightCurlRatio: 0,
+    avgHandScale: 0,
+    frameLuma: 0.5,
+    peakThrustVel: 0,
+    handsDetected: 0,
+    confidence: 0,
+    timestamp: 0,
+  };
+
+  private onGesture: (move: MoveType, isEdge: boolean) => void;
+  private onStatusChange: (status: CameraStatus, label: string) => void;
+  private onFingertips?: (
+    left: Array<{ x: number; y: number; z: number; speed: number }> | null,
+    right: Array<{ x: number; y: number; z: number; speed: number }> | null,
+    move: MoveType,
+  ) => void;
+  private onTelemetry?: (snap: GestureSnapshot) => void;
+
+  constructor(
+    onGesture: (move: MoveType, isEdge: boolean) => void,
+    onStatusChange: (status: CameraStatus, label: string) => void,
+    onFingertips?: (
+      left: Array<{ x: number; y: number; z: number; speed: number }> | null,
+      right: Array<{ x: number; y: number; z: number; speed: number }> | null,
+      move: MoveType,
+    ) => void,
+    onTelemetry?: (snap: GestureSnapshot) => void,
+  ) {
+    this.onGesture = onGesture;
+    this.onStatusChange = onStatusChange;
+    this.onFingertips = onFingertips;
+    this.onTelemetry = onTelemetry;
+    this.video = document.createElement('video');
+    this.video.playsInline = true;
+    this.video.muted = true;
+    this.video.autoplay = true;
+    this.lumaCanvas = document.createElement('canvas');
+    this.lumaCanvas.width = 24;
+    this.lumaCanvas.height = 18;
+    this.lumaCtx = this.lumaCanvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  public attachCanvas(canvas: HTMLCanvasElement | null): void {
+    this.pipCanvas = canvas;
+    this.pipCtx = canvas ? canvas.getContext('2d') : null;
+  }
+
+  public setCalibrationOverlay(enabled: boolean): void {
+    this.calibrationOverlay = enabled;
+  }
+
+  public setSensitivity(sens: number): void {
+    this.sensitivity = Math.min(2.0, Math.max(0.5, sens));
+  }
+
+  public setCalibration(cal: GestureCalibration): void {
+    this.calibration = clampCalibration(cal);
+  }
+
+  public getCalibration(): GestureCalibration {
+    return { ...this.calibration };
+  }
+
+  public getStatus(): CameraStatus {
+    return this.status;
+  }
+
+  public getSnapshot(): GestureSnapshot {
+    return this.lastSnapshot;
+  }
+
+  public async toggle(): Promise<void> {
+    if (this.status === 'active' || this.status === 'loading') {
+      this.stop();
+    } else {
+      await this.start();
+    }
+  }
+
+  public async start(): Promise<void> {
+    if (this.status === 'active' || this.status === 'loading') return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.setStatus('unavailable', 'No Camera API');
+      return;
+    }
+
+    const gen = ++this.startGeneration;
+    this.setStatus('loading', 'Starting Camera...');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 320 },
+          height: { ideal: 240 },
+          facingMode: 'user',
+        },
+        audio: false,
+      });
+      if (gen !== this.startGeneration) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stream = stream;
+      this.video.srcObject = this.stream;
+      await this.video.play();
+      if (gen !== this.startGeneration) {
+        this.stopStreamOnly();
+        return;
+      }
+
+      if (!this.landmarker) {
+        this.setStatus('loading', 'Loading Hand AI...');
+        const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
+        if (gen !== this.startGeneration) {
+          this.stopStreamOnly();
+          return;
+        }
+        try {
+          this.landmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: MODEL_CDN,
+              delegate: 'GPU',
+            },
+            runningMode: 'VIDEO',
+            numHands: 2,
+            minHandDetectionConfidence: 0.55,
+            minHandPresenceConfidence: 0.55,
+            minTrackingConfidence: 0.5,
+          });
+        } catch {
+          this.landmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: MODEL_CDN,
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO',
+            numHands: 2,
+            minHandDetectionConfidence: 0.55,
+            minHandPresenceConfidence: 0.55,
+            minTrackingConfidence: 0.5,
+          });
+        }
+        if (gen !== this.startGeneration) {
+          this.stopStreamOnly();
+          return;
+        }
+      }
+
+      this.setStatus('active', 'Ready');
+      this.startPolling();
+    } catch (err) {
+      if (gen !== this.startGeneration) {
+        this.stopStreamOnly();
+        return;
+      }
+      const name = err instanceof DOMException ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        this.setStatus('denied', 'Camera Denied');
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        this.setStatus('unavailable', 'No Camera Found');
+      } else {
+        this.setStatus('error', 'Tracking Offline');
+      }
+      this.stopStreamOnly();
+    }
+  }
+
+  private setStatus(status: CameraStatus, label: string): void {
+    this.status = status;
+    this.lastSnapshot = {
+      ...this.lastSnapshot,
+      label,
+      handsDetected: status === 'active' ? this.lastSnapshot.handsDetected : 0,
+    };
+    this.onStatusChange(status, label);
+  }
+
+  private startPolling(): void {
+    this.stopPolling();
+    // ~22 Hz detection loop catches rapid jabs and depth thrusts cleanly
+    this.pollTimer = window.setInterval(() => this.processFrame(), 45);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private stopStreamOnly(): void {
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.video.srcObject = null;
+  }
+
+  public stop(): void {
+    this.startGeneration++;
+    this.stopPolling();
+    this.stopStreamOnly();
+    this.prevHands.clear();
+    this.lastVideoTime = -1;
+    this.holdLabel = '';
+    this.holdLabelUntil = 0;
+    this.lastSnapshot = {
+      move: MoveType.NONE,
+      label: 'Camera Off',
+      leftSpeed: 0,
+      rightSpeed: 0,
+      leftPower: 0,
+      rightPower: 0,
+      leftPose: 'none',
+      rightPose: 'none',
+      leftCurlRatio: 0,
+      rightCurlRatio: 0,
+      avgHandScale: 0,
+      frameLuma: 0.5,
+      peakThrustVel: 0,
+      handsDetected: 0,
+      confidence: 0,
+      timestamp: performance.now(),
+    };
+    this.setStatus('off', 'Camera Off');
+  }
+
+  /**
+   * Tilt-invariant 3D finger-curl pose classification driven by user calibration thresholds.
+   */
+  private classifyPose(lm: NormalizedLandmark[]): { pose: HandPose; curlRatio: number } {
+    const wrist = lm[0];
+    const tips = [8, 12, 16, 20];
+    const pips = [6, 10, 14, 18];
+    const mcps = [5, 9, 13, 17];
+    const dist3 = (a: NormalizedLandmark, b: NormalizedLandmark) =>
+      Math.hypot(a.x - b.x, a.y - b.y, (a.z - b.z) * 0.65);
+
+    const fistThr = this.calibration.fistCurlThreshold;
+    const fistMcpThr = fistThr + 0.17;
+    const palmThr = Math.max(fistThr + 0.04, this.calibration.palmOpenThreshold);
+    const palmMcpThr = palmThr + 0.25;
+
+    let curled = 0;
+    let extended = 0;
+    const ratios: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const tipDist = dist3(lm[tips[i]], wrist);
+      const pipDist = Math.max(0.01, dist3(lm[pips[i]], wrist));
+      const mcpDist = Math.max(0.01, dist3(lm[mcps[i]], wrist));
+      ratios.push(tipDist / pipDist);
+      if (tipDist < pipDist * fistThr || tipDist < mcpDist * fistMcpThr) {
+        curled++;
+      } else if (tipDist > pipDist * palmThr && tipDist > mcpDist * palmMcpThr) {
+        extended++;
+      }
+    }
+
+    ratios.sort((a, b) => a - b);
+    // Average of the two middle fingers gives a stable curl reading for calibration UI
+    const curlRatio = (ratios[1] + ratios[2]) * 0.5;
+
+    if (curled >= 3) return { pose: 'fist', curlRatio };
+    if (extended >= 3) return { pose: 'palm', curlRatio };
+    // Fallback for straight-on foreshortened fists: tips tucked close to palm center
+    const palmSize = Math.max(0.04, dist3(lm[9], wrist));
+    let nearPalm = 0;
+    for (let i = 0; i < 4; i++) {
+      if (dist3(lm[tips[i]], lm[9]) < palmSize * (0.85 * (fistThr / 1.07))) nearPalm++;
+    }
+    if (nearPalm >= 3) return { pose: 'fist', curlRatio };
+    return { pose: 'neutral', curlRatio };
+  }
+
+  private sampleFrameLuma(now: number): void {
+    if (!this.lumaCtx || now - this.lastLumaSampleMs < 260) return;
+    if (this.video.readyState < 2 || this.video.videoWidth === 0) return;
+    this.lastLumaSampleMs = now;
+    try {
+      this.lumaCtx.drawImage(this.video, 0, 0, this.lumaCanvas.width, this.lumaCanvas.height);
+      const img = this.lumaCtx.getImageData(0, 0, this.lumaCanvas.width, this.lumaCanvas.height).data;
+      let sum = 0;
+      const pixels = img.length / 4;
+      for (let i = 0; i < img.length; i += 4) {
+        sum += img[i] * 0.299 + img[i + 1] * 0.587 + img[i + 2] * 0.114;
+      }
+      this.frameLuma = Math.min(1, Math.max(0, sum / (pixels * 255)));
+    } catch {
+      // Ignore tainted-canvas or transient readback errors.
+    }
+  }
+
+  private handScale(lm: NormalizedLandmark[]): number {
+    return Math.hypot(lm[9].x - lm[0].x, lm[9].y - lm[0].y);
+  }
+
+  private processFrame(): void {
+    if (
+      this.status !== 'active' ||
+      !this.landmarker ||
+      this.video.readyState < 2 ||
+      this.video.videoWidth === 0
+    ) {
+      return;
+    }
+
+    const now = performance.now();
+    if (this.lastVideoTime > 0 && this.video.currentTime === this.lastVideoTime) return;
+    this.lastVideoTime = this.video.currentTime;
+    this.sampleFrameLuma(now);
+
+    let result;
+    try {
+      result = this.landmarker.detectForVideo(this.video, now);
+    } catch {
+      return;
+    }
+
+    const hands = result.landmarks ?? [];
+    const handedness = result.handedness ?? [];
+
+    // Resolve handedness with mirroring + disambiguate duplicate labels during fast crosses
+    const assigned: Array<{ side: 'Left' | 'Right'; lm: NormalizedLandmark[] }> = hands.map(
+      (lm, i) => {
+        const rawCat = handedness[i]?.[0]?.categoryName ?? 'Right';
+        const side: 'Left' | 'Right' = rawCat === 'Left' ? 'Right' : 'Left';
+        return { side, lm };
+      },
+    );
+    if (assigned.length === 2 && assigned[0].side === assigned[1].side) {
+      const m0 = 1 - assigned[0].lm[9].x;
+      const m1 = 1 - assigned[1].lm[9].x;
+      if (m0 <= m1) {
+        assigned[0].side = 'Left';
+        assigned[1].side = 'Right';
+      } else {
+        assigned[0].side = 'Right';
+        assigned[1].side = 'Left';
+      }
+    }
+
+    const seenSides = new Set<'Left' | 'Right'>();
+    let leftSpeed = 0;
+    let rightSpeed = 0;
+    let leftRelScaleVel = 0;
+    let rightRelScaleVel = 0;
+    let leftZVel = 0;
+    let rightZVel = 0;
+    let leftLm: NormalizedLandmark[] | null = null;
+    let rightLm: NormalizedLandmark[] | null = null;
+    let leftPose: HandPose = 'none';
+    let rightPose: HandPose = 'none';
+    let leftCurlRatio = 0;
+    let rightCurlRatio = 0;
+    let handScaleSum = 0;
+    let handScaleCount = 0;
+
+    for (const entry of assigned) {
+      const { side, lm } = entry;
+      seenSides.add(side);
+      const cx = 1 - lm[9].x;
+      const cy = lm[9].y;
+      const cz = lm[9].z;
+      const rawScale = Math.max(0.03, this.handScale(lm));
+      handScaleSum += rawScale;
+      handScaleCount++;
+      const prev = this.prevHands.get(side);
+
+      let spd = 0;
+      let relScVel = 0;
+      let zVel = 0;
+      let smoothedScale = rawScale;
+      if (prev && now - prev.time < 550) {
+        const dt = Math.max(0.025, (now - prev.time) / 1000);
+        smoothedScale = rawScale * 0.65 + prev.scale * 0.35;
+        const moveDist = Math.hypot(cx - prev.x, cy - prev.y);
+        spd = moveDist / dt;
+        relScVel = (smoothedScale - prev.scale) / (Math.max(0.04, prev.scale) * dt);
+        // MediaPipe negative Z = closer to webcam
+        zVel = (prev.z - cz) / dt;
+      }
+      this.prevHands.set(side, { x: cx, y: cy, z: cz, scale: smoothedScale, time: now });
+
+      const { pose, curlRatio } = this.classifyPose(lm);
+      if (side === 'Left') {
+        leftLm = lm;
+        leftSpeed = spd;
+        leftRelScaleVel = relScVel;
+        leftZVel = zVel;
+        leftPose = pose;
+        leftCurlRatio = curlRatio;
+      } else {
+        rightLm = lm;
+        rightSpeed = spd;
+        rightRelScaleVel = relScVel;
+        rightZVel = zVel;
+        rightPose = pose;
+        rightCurlRatio = curlRatio;
+      }
+    }
+    const avgHandScale = handScaleCount > 0 ? handScaleSum / handScaleCount : 0;
+    const peakThrustVel = Math.max(0, leftRelScaleVel, rightRelScaleVel);
+
+    // Prune stale histories for hands no longer visible
+    for (const side of ['Left', 'Right'] as const) {
+      if (!seenSides.has(side)) {
+        const prev = this.prevHands.get(side);
+        if (prev && now - prev.time > 600) {
+          this.prevHands.delete(side);
+        }
+      }
+    }
+
+    const leftFist = leftPose === 'fist';
+    const rightFist = rightPose === 'fist';
+    const leftOpen = leftPose === 'palm';
+    const rightOpen = rightPose === 'palm';
+
+    // Unified strike power combining 2D jab speed + forward depth/scale thrust
+    const punchThreshold = this.calibration.punchVelocityThreshold / this.sensitivity;
+    const relThrustThreshold = this.calibration.depthThrustThreshold / this.sensitivity;
+    const zThrustThreshold =
+      (0.16 * (this.calibration.depthThrustThreshold / 0.42)) / this.sensitivity;
+    const leftPower = leftLm
+      ? Math.max(
+          0,
+          leftSpeed / punchThreshold,
+          leftRelScaleVel / relThrustThreshold,
+          leftZVel / zThrustThreshold,
+        )
+      : 0;
+    const rightPower = rightLm
+      ? Math.max(
+          0,
+          rightSpeed / punchThreshold,
+          rightRelScaleVel / relThrustThreshold,
+          rightZVel / zThrustThreshold,
+        )
+      : 0;
+
+    const cooldownOk = now - this.lastPunchTime > 250;
+
+    let move = MoveType.NONE;
+    let label = hands.length === 0 ? 'Show Hands' : 'Stance';
+    let isEdge = false;
+
+    const bothHigh =
+      !!leftLm && !!rightLm && leftLm[9].y < 0.5 && rightLm[9].y < 0.5;
+    const handDist =
+      leftLm && rightLm
+        ? Math.hypot(leftLm[9].x - rightLm[9].x, leftLm[9].y - rightLm[9].y)
+        : 999;
+    const wristDist =
+      leftLm && rightLm
+        ? Math.hypot(leftLm[0].x - rightLm[0].x, leftLm[0].y - rightLm[0].y)
+        : 999;
+    const handsClose =
+      !!leftLm &&
+      !!rightLm &&
+      (handDist < 0.21 || wristDist < 0.2) &&
+      leftLm[9].y < 0.85 &&
+      rightLm[9].y < 0.85;
+
+    const leftCanPunch =
+      !!leftLm && ((leftFist && leftPower >= 1.0) || (leftPose === 'neutral' && leftPower >= 1.45));
+    const rightCanPunch =
+      !!rightLm && ((rightFist && rightPower >= 1.0) || (rightPose === 'neutral' && rightPower >= 1.45));
+
+    if (
+      cooldownOk &&
+      bothHigh &&
+      (leftFist || rightFist) &&
+      leftPose !== 'palm' &&
+      rightPose !== 'palm' &&
+      handDist < 0.42
+    ) {
+      move = MoveType.SPECIAL;
+      label = 'SPECIAL!';
+      isEdge = true;
+      this.lastPunchTime = now;
+      this.holdLabel = 'SPECIAL!';
+      this.holdLabelUntil = now + 520;
+    } else if (handsClose) {
+      move = MoveType.STRONG_GUARD;
+      label = 'Cross Guard';
+    } else if (cooldownOk && leftCanPunch && rightCanPunch && leftFist && rightFist) {
+      move = MoveType.HEAVY_STRIKE;
+      label = 'HEAVY!';
+      isEdge = true;
+      this.lastPunchTime = now;
+      this.holdLabel = 'HEAVY STRIKE!';
+      this.holdLabelUntil = now + 480;
+    } else if (cooldownOk && leftCanPunch && (!rightCanPunch || leftPower >= rightPower)) {
+      move = MoveType.LEFT_PUNCH;
+      label = 'Left Punch';
+      isEdge = true;
+      this.lastPunchTime = now;
+      this.holdLabel = 'Left Punch!';
+      this.holdLabelUntil = now + 420;
+    } else if (cooldownOk && rightCanPunch) {
+      move = MoveType.RIGHT_PUNCH;
+      label = 'Right Punch';
+      isEdge = true;
+      this.lastPunchTime = now;
+      this.holdLabel = 'Right Punch!';
+      this.holdLabelUntil = now + 420;
+    } else if (
+      (leftOpen && !!leftLm && leftLm[9].y < 0.86) ||
+      (rightOpen && !!rightLm && rightLm[9].y < 0.86)
+    ) {
+      move = MoveType.BLOCK;
+      label = 'Block';
+    }
+
+    const displayLabel =
+      move === MoveType.NONE && now < this.holdLabelUntil && this.holdLabel
+        ? this.holdLabel
+        : label;
+
+    this.lastSnapshot = {
+      move,
+      label: displayLabel,
+      leftSpeed,
+      rightSpeed,
+      leftPower,
+      rightPower,
+      leftPose,
+      rightPose,
+      leftCurlRatio,
+      rightCurlRatio,
+      avgHandScale,
+      frameLuma: this.frameLuma,
+      peakThrustVel,
+      handsDetected: hands.length,
+      confidence: hands.length > 0 ? 1 : 0,
+      timestamp: now,
+    };
+
+    if (move !== MoveType.NONE) {
+      this.onGesture(move, isEdge);
+    }
+    this.onTelemetry?.(this.lastSnapshot);
+
+    if (this.onFingertips) {
+      const tipIndices = [4, 8, 12, 16, 20];
+      const mapTips = (lm: NormalizedLandmark[] | null, speed: number) =>
+        lm
+          ? tipIndices.map((idx) => ({
+              x: 1 - lm[idx].x,
+              y: lm[idx].y,
+              z: -lm[idx].z * 1.1,
+              speed,
+            }))
+          : null;
+      this.onFingertips(mapTips(leftLm, leftSpeed), mapTips(rightLm, rightSpeed), move);
+    }
+
+    this.drawPip(assigned, displayLabel, leftPower, rightPower, leftPose, rightPose);
+  }
+
+  private drawPip(
+    assigned: Array<{ side: 'Left' | 'Right'; lm: NormalizedLandmark[] }>,
+    label: string,
+    leftPower: number,
+    rightPower: number,
+    leftPose: HandPose,
+    rightPose: HandPose,
+  ): void {
+    const canvas = this.pipCanvas;
+    const ctx = this.pipCtx;
+    if (!canvas || !ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+
+    // Mirrored webcam feed
+    if (this.video.readyState >= 2 && this.video.videoWidth > 0) {
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(this.video, 0, 0, w, h);
+    }
+    ctx.restore();
+
+    // Subtle dark vignette for skeleton readability
+    ctx.fillStyle = 'rgba(10, 9, 11, 0.28)';
+    ctx.fillRect(0, 0, w, h);
+
+    // Optional framing guide during settings calibration
+    if (this.calibrationOverlay) {
+      ctx.save();
+      ctx.strokeStyle =
+        assigned.length > 0
+          ? 'rgba(56, 194, 154, 0.55)'
+          : 'rgba(232, 194, 114, 0.55)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(18, 16, w - 36, h - 38);
+      ctx.restore();
+    }
+
+    // Draw landmarks mirrored, color-coded by hand side & pose
+    for (const { side, lm } of assigned) {
+      const pose = side === 'Left' ? leftPose : rightPose;
+      const stroke =
+        pose === 'fist'
+          ? side === 'Left'
+            ? '#5fb8ff'
+            : '#ff7744'
+          : pose === 'palm'
+            ? '#38c29a'
+            : '#d4c39c';
+
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = pose === 'fist' ? 2.6 : 2;
+      ctx.beginPath();
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const pa = lm[a];
+        const pb = lm[b];
+        ctx.moveTo((1 - pa.x) * w, pa.y * h);
+        ctx.lineTo((1 - pb.x) * w, pb.y * h);
+      }
+      ctx.stroke();
+
+      // Draw pose indicator halo around palm center
+      const px = (1 - lm[9].x) * w;
+      const py = lm[9].y * h;
+      if (pose === 'fist' || pose === 'palm') {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(px, py, pose === 'fist' ? 12 : 16, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#f7dc9b';
+      for (const pt of lm) {
+        ctx.beginPath();
+        ctx.arc((1 - pt.x) * w, pt.y * h, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Compact live pose badges at top corners
+    ctx.font = 'bold 9px monospace';
+    if (leftPose !== 'none') {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(4, 4, 58, 14);
+      ctx.fillStyle = leftPose === 'fist' ? '#5fb8ff' : leftPose === 'palm' ? '#38c29a' : '#d4c39c';
+      ctx.fillText(`L:${leftPose.toUpperCase()}`, 8, 14);
+    }
+    if (rightPose !== 'none') {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(w - 62, 4, 58, 14);
+      ctx.fillStyle = rightPose === 'fist' ? '#ff7744' : rightPose === 'palm' ? '#38c29a' : '#d4c39c';
+      ctx.fillText(`R:${rightPose.toUpperCase()}`, w - 58, 14);
+    }
+
+    // Dual punch-power bars along bottom edge with trigger threshold notch at 66%
+    const barW = w / 2 - 6;
+    const lFill = Math.min(1, leftPower / 1.5);
+    const rFill = Math.min(1, rightPower / 1.5);
+    const threshX = barW * (1 / 1.5);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.62)';
+    ctx.fillRect(4, h - 9, barW, 5);
+    ctx.fillRect(w / 2 + 2, h - 9, barW, 5);
+
+    ctx.fillStyle = leftPower >= 1 ? '#ffffff' : '#5fb8ff';
+    ctx.fillRect(4, h - 9, barW * lFill, 5);
+    ctx.fillStyle = rightPower >= 1 ? '#ffffff' : '#f05a46';
+    ctx.fillRect(w / 2 + 2, h - 9, barW * rFill, 5);
+
+    // Trigger threshold ticks
+    ctx.fillStyle = 'rgba(247, 220, 155, 0.9)';
+    ctx.fillRect(4 + threshX, h - 11, 1.5, 9);
+    ctx.fillRect(w / 2 + 2 + threshX, h - 11, 1.5, 9);
+
+    if (label && assigned.length === 0) {
+      ctx.fillStyle = 'rgba(245, 239, 227, 0.78)';
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('SHOW HANDS TO CAMERA', w / 2, h / 2);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  public dispose(): void {
+    this.stop();
+    if (this.landmarker) {
+      this.landmarker.close();
+      this.landmarker = null;
+    }
+  }
+}

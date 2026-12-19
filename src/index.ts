@@ -1,0 +1,4336 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import * as xb from 'xrblocks';
+import { buildArenaEnvironment, BuiltArena } from './arenas.ts';
+import { SoundEngine } from './audio.ts';
+import { CombatAI } from './combatAI.ts';
+import {
+  ARENA_ORDER,
+  ARENAS,
+  COMBO_WINDOW_SEC,
+  DIFFICULTIES,
+  DODGE_DURATION_SEC,
+  FINISHER_DAMAGE_MULT,
+  MAX_CHI,
+  MAX_GUARD,
+  MOVE_DATA,
+  PARRY_WINDOW_SEC,
+  PLAYER_BASE_PALETTE,
+  PLAYER_MAX_HP,
+  RING_FIGHT_DISTANCE_MAX,
+  RING_FIGHT_DISTANCE_MIN,
+  ROUND_DURATION_SECONDS,
+  ROUNDS_TO_WIN,
+  STYLES,
+} from './constants.ts';
+import { FighterAnimState, FighterRig } from './fighterRig.ts';
+import { GestureEngine } from './gestureEngine.ts';
+import { HandFingertipTrails } from './handTrails.ts';
+import { GameHUD } from './hud.ts';
+import { CombatParticles } from './particles.ts';
+import { PackVfxEngine } from './packVfx.ts';
+import {
+  applyUnlocks,
+  clampFighterProfile,
+  loadSave,
+  persistSave,
+  sanitizeCustomAbilities,
+} from './storage.ts';
+import { createProceduralTextures, ProceduralTextureSet } from './textures.ts';
+import {
+  AIState,
+  ArenaId,
+  CameraStatus,
+  CombatSnapshot,
+  CustomAbilityDef,
+  DifficultyId,
+  FighterStyleId,
+  FinisherBranchId,
+  FloatingPopupEvent,
+  GamePhase,
+  MatchMode,
+  MoveType,
+  ReplayMarkerPoint,
+  SaveData,
+  TrainingChecklist,
+} from './types.ts';
+import {
+  ReplayCameraAngle,
+  ReplayEvent,
+  ReplayRecorder,
+  ReplayStore,
+  sampleReplayAt,
+  SavedReplay,
+} from './replay.ts';
+import {
+  AuthoritativeRoomClient,
+  AuthCombatEvent,
+  AuthRoomSnapshot,
+} from './authoritativeClient.ts';
+import {
+  buildDailyTrialPlan,
+  DailyTrialPlan,
+  getLocalDateKey,
+  grantDailyTrialRewards,
+} from './dailyTrial.ts';
+import { InputHub } from './input/inputHub.ts';
+import {
+  HardwareBridgeProvider,
+  KeyboardTouchProvider,
+  PhoneGyroProvider,
+  WebcamHandProvider,
+  WebXRControllerProvider,
+} from './input/providers.ts';
+import { MAX_ROOM_PLAYERS, MultiplayerManager, NetMessage } from './multiplayer.ts';
+import { GAME_PACKS, GamePackId } from './platform/gamePack.ts';
+import { VrmAvatarController } from './vrmAvatar.ts';
+import { createPresetVrmBuffer, VrmPresetId } from './vrmPresets.ts';
+import { VrmPersistenceStore } from './vrmStore.ts';
+
+class PalmStrikeScript extends xb.Script {
+  private textures!: ProceduralTextureSet;
+  private sound!: SoundEngine;
+  private hud!: GameHUD;
+  private gesture!: GestureEngine;
+  private particles!: CombatParticles;
+  private packVfx!: PackVfxEngine;
+  private handTrails!: HandFingertipTrails;
+  private ai = new CombatAI();
+
+  private arena: BuiltArena | null = null;
+  private playerRig!: FighterRig;
+  private enemyRig!: FighterRig;
+
+  private keyLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private rimLight!: THREE.DirectionalLight;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+
+  private save: SaveData = loadSave();
+  private phase: GamePhase = GamePhase.TITLE;
+  private mode: MatchMode = 'solo';
+  private difficulty: DifficultyId = this.save.difficulty;
+  private arenaId: ArenaId = this.save.selectedArena;
+  private styleId: FighterStyleId = this.save.selectedStyle;
+
+  // Combat state
+  private playerHp = PLAYER_MAX_HP;
+  private playerChi = 30;
+  private enemyHp = 100;
+  private enemyMaxHp = 100;
+  private enemyChi = 25;
+  private roundNumber = 1;
+  private playerRounds = 0;
+  private enemyRounds = 0;
+  private roundBanner = '';
+  private roundTransitionTimer = 0;
+  private pendingRoundWinner: 'p1' | 'p2' | null = null;
+  private roundTimer = ROUND_DURATION_SECONDS;
+  private comboCount = 0;
+  private comboTimer = 0;
+  private enemyComboCount = 0;
+  private enemyComboTimer = 0;
+  private score = 0;
+  private hitsLanded = 0;
+  private hitsBlocked = 0;
+  private hitstopTimer = 0;
+  private shakeIntensity = 0;
+  private simTime = 0;
+  private lastFrameMs = 0;
+  private camZoomBoost = 0;
+  private baseCamFov = 50;
+  private bossCutsceneTimer = 0;
+  private enemyTelegraphKind: 'none' | 'normal' | 'heavy' | 'special' = 'none';
+  private popupSeq = 1;
+  private playerGuard = 0;
+  private enemyGuard = 0;
+  private playerDamageFlash = 0;
+  private arcadeStage = 1;
+  private net!: MultiplayerManager;
+  private netSyncTimer = 0;
+  private authClient!: AuthoritativeRoomClient;
+  private remoteRigs = new Map<string, FighterRig>();
+  private remotePositions = new Map<string, THREE.Vector3>();
+  private srvInputTimer = 0;
+  private prevSrvGuard = false;
+  private prevSrvStrongGuard = false;
+  private prevSrvMoveX = 0;
+  private prevSrvMoveZ = 0;
+  private gamePack: GamePackId = 'hand_combat';
+  private inputHub!: InputHub;
+  private webcamProvider!: WebcamHandProvider;
+  private keyTouchProvider!: KeyboardTouchProvider;
+  private gyroProvider!: PhoneGyroProvider;
+  private xrInputProvider!: WebXRControllerProvider;
+  private hwBridgeProvider!: HardwareBridgeProvider;
+  private p2CustomVrm: VrmAvatarController | null = null;
+  private p2PinnedCustomVrm = false;
+  private vrmStore = new VrmPersistenceStore();
+  private autoAiVrm = this.vrmStore.getAutoAiEnabled();
+  private aiVrmLoadSeq = 0;
+  private studioOpen = false;
+  private dailyPlan: DailyTrialPlan | null = null;
+  private dailyStageIdx = 0;
+  private dailyStepIdx = 0;
+  private dailyTimeLeft = 0;
+  private dailyMinTimeLeft = 99;
+  private dailyMistakeTimer = 0;
+
+  // Player movement & move state
+  private playerPos = new THREE.Vector3(0, 0, 1.4);
+  private enemyPos = new THREE.Vector3(0, 0, -1.1);
+  private playerMove = MoveType.NONE;
+  private playerMoveTimer = 0;
+  private playerMoveDuration = 0;
+  private playerMoveHitDone = false;
+  private playerHeldBlock = false;
+  private playerHeldStrongGuard = false;
+  private playerHitstunTimer = 0;
+  private p1ParryTimer = 0;
+  private p1ParryAnimTimer = 0;
+  private p1DodgeTimer = 0;
+  private p1DodgeSide: 'left' | 'right' = 'left';
+  private p1ChainStage = 0; // 0 = idle, 1 = Jab landed, 2 = Jab-Cross landed, 3 = Jab-Cross-Jab branch ready
+  private p1FinisherWindowTimer = 0;
+  private p1FinisherReady = false;
+  private p1MoveIsFinisher = false;
+  private p1MoveBranch: FinisherBranchId = 'none';
+  private p1CounterVulnTimer = 0;
+  private bufferedMove: MoveType = MoveType.NONE;
+  private bufferedTimer = 0;
+  private customSeqHistory: Array<{ move: MoveType; time: number }> = [];
+  private customProgressSnap: {
+    name: string;
+    matched: number;
+    total: number;
+    colorHex: number;
+  } | null = null;
+  private customSeqTimeoutTimer = 0;
+
+  // P2 / AI state
+  private enemyMove = MoveType.NONE;
+  private enemyMoveTimer = 0;
+  private enemyMoveDuration = 0;
+  private enemyMoveHitDone = false;
+  private enemyHeldBlock = false;
+  private enemyHeldStrongGuard = false;
+  private enemyHitstunTimer = 0;
+  private p2ParryTimer = 0;
+  private p2ParryAnimTimer = 0;
+  private p2DodgeTimer = 0;
+  private p2DodgeSide: 'left' | 'right' = 'left';
+  private enemyLastPunches: MoveType[] = [];
+  private enemyFinisherReady = false;
+  private enemyMoveIsFinisher = false;
+  private enemyCounterVulnTimer = 0;
+  private lastEnemyAiState: AIState = AIState.OBSERVE;
+  private enemyAnimState: FighterAnimState = 'idle';
+  private enemyAnimProgress = 0;
+  private playerKoProgress = 0;
+  private victoryTime = 0;
+  private fireworkTimer = 0;
+  private victoryOrbitAngle = 0;
+  private fireworkCount = 0;
+
+  // Local Battle Replay Recorder & Cinematic Playback
+  private replayRecorder = new ReplayRecorder();
+  private replayStore = new ReplayStore();
+  private lastRecordedReplay: SavedReplay | null = null;
+  private lastReplaySaved = false;
+  private p1AnimState: FighterAnimState = 'idle';
+  private p1AnimP = 0;
+  private p1MoveSpd = 0;
+  private p2AnimState: FighterAnimState = 'idle';
+  private p2AnimP = 0;
+  private p2MoveSpd = 0;
+  private p1HitFlashed = false;
+  private p2HitFlashed = false;
+
+  private activeReplay: SavedReplay | null = null;
+  private replayReturnPhase: GamePhase = GamePhase.TITLE;
+  private replayReturnArenaId: ArenaId = ArenaId.TRAINING_VILLAGE;
+  private replayTime = 0;
+  private replayPlaying = true;
+  private replaySpeed = 1;
+  private replayCameraAngle: ReplayCameraAngle = 'director';
+  private replayLastFrameIdx = -1;
+  private replayMarkers: ReplayMarkerPoint[] = [];
+  private replayDirectorShot = 'Sideline';
+  private replayDirectorTimer = 0;
+  private replayDirectorMode: 'neutral' | 'push_p1' | 'push_p2' | 'ko_orbit' | 'shoulder' = 'neutral';
+  private replayComboCount = 0;
+  private replayRoundNum = 1;
+  private replayRoundBanner = '';
+  private replayTimerSec = 99;
+  private replayP1Rounds = 0;
+  private replayP2Rounds = 0;
+  private replayP1Hp = 100;
+  private replayP1MaxHp = 100;
+  private replayP1Chi = 0;
+  private replayP1Guard = 0;
+  private replayP2Hp = 100;
+  private replayP2MaxHp = 100;
+  private replayP2Chi = 0;
+  private replayP2Guard = 0;
+  private replayBossPhase2 = false;
+
+  // Callout & training state
+  private callout = '';
+  private calloutId = 0;
+  private unlockMessage = '';
+  private training: TrainingChecklist = {
+    leftPunch: false,
+    rightPunch: false,
+    block: false,
+    strongGuard: false,
+    special: false,
+  };
+  private cameraStatus: CameraStatus = 'off';
+  private gestureLabel = 'Camera Off';
+
+  // Held keys
+  private heldKeys = new Set<string>();
+  private hudThrottle = 0;
+
+  // Title-screen gesture tutorial & settings calibration state
+  private tutorialOpen = false;
+  private settingsOpen = false;
+  private tutPreviewMove: MoveType = MoveType.NONE;
+  private tutPreviewTimer = 0;
+  private tutPreviewDuration = 0.55;
+
+  // Scratch vectors (zero GC in update loop)
+  private readonly _camTarget = new THREE.Vector3();
+  private readonly _camLook = new THREE.Vector3();
+  private readonly _scratchA = new THREE.Vector3();
+  private readonly _scratchB = new THREE.Vector3();
+  private readonly _projVec = new THREE.Vector3();
+  private readonly _headTargetA = new THREE.Vector3();
+  private readonly _headTargetB = new THREE.Vector3();
+
+  private onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
+  private onKeyUpBound = (e: KeyboardEvent) => this.handleKeyUp(e);
+  private onBlurBound = () => this.handleBlur();
+  private onPointerDownBound = () => this.sound?.unlock();
+
+  init() {
+    this.sound = new SoundEngine(
+      this.save.muted,
+      this.save.sfxVolume,
+      this.save.ambianceVolume,
+    );
+
+    // Studio PBR environment reflections (RoomEnvironment via PMREMGenerator)
+    const renderer = xb.core.renderer;
+    let maxAniso = 4;
+    if (renderer instanceof THREE.WebGLRenderer) {
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      this.envRT = pmrem.fromScene(roomEnv, 0.04);
+      xb.scene.environment = this.envRT.texture;
+      roomEnv.dispose();
+      pmrem.dispose();
+
+      maxAniso = renderer.capabilities.getMaxAnisotropy();
+    }
+    this.textures = createProceduralTextures(maxAniso);
+
+    // Balanced warm/cool 3-point lighting rig
+    this.hemiLight = new THREE.HemisphereLight(0x8ec5ea, 0x7b5d3a, 1.05);
+    this.add(this.hemiLight);
+
+    this.keyLight = new THREE.DirectionalLight(0xffdfab, 2.6);
+    this.keyLight.position.set(7, 13, 8);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 36;
+    const d = 10;
+    this.keyLight.shadow.camera.left = -d;
+    this.keyLight.shadow.camera.right = d;
+    this.keyLight.shadow.camera.top = d;
+    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.025;
+    this.add(this.keyLight);
+
+    this.rimLight = new THREE.DirectionalLight(0xaad0ff, 0.85);
+    this.rimLight.position.set(-7, 6, -9);
+    this.add(this.rimLight);
+
+    // Pooled particle effects & camera-space fingertip ribbons
+    this.particles = new CombatParticles();
+    this.add(this.particles.group);
+    this.packVfx = new PackVfxEngine();
+    this.add(this.packVfx.group);
+    this.handTrails = new HandFingertipTrails();
+    this.add(this.handTrails.group);
+
+    // Player articulated rig
+    const style = STYLES[this.styleId];
+    const prof = this.save.fighterProfile;
+    this.playerRig = new FighterRig(
+      {
+        ...PLAYER_BASE_PALETTE,
+        gi: prof.giColor,
+        trim: prof.wrapColor,
+        gloves: style.gloveColor,
+        accent: style.auraColor,
+      },
+      this.textures,
+      { name: 'PlayerFighter', scale: 1.0 },
+    );
+    this.playerRig.setGamePack(this.gamePack);
+    this.add(this.playerRig.root);
+
+    // Build initial arena & opponent
+    this.loadArena(this.arenaId);
+
+    // Real MediaPipe gesture engine (wrapped behind sensor-agnostic WebcamHandProvider)
+    this.gesture = new GestureEngine(
+      (move, isEdge) => {
+        if (this.settingsOpen) return;
+        if (this.phase === GamePhase.TITLE && this.tutorialOpen) {
+          if (isEdge || move === MoveType.BLOCK || move === MoveType.STRONG_GUARD) {
+            this.sound.unlock();
+            this.hud.notifyTutorialMove(move);
+          }
+          return;
+        }
+        this.webcamProvider?.pushGestureEdge(move, isEdge);
+      },
+      (status, label) => {
+        this.cameraStatus = status;
+        this.gestureLabel = label;
+        if (status !== 'active') this.handTrails?.clear();
+        this.pushHud();
+      },
+      (left, right, move) => {
+        const boostColor =
+          move === MoveType.SPECIAL
+            ? 0xfff0b3
+            : move === MoveType.STRONG_GUARD
+              ? 0xf7dc9b
+              : null;
+        this.handTrails?.setTrackedFrame(
+          { left, right, boostColor },
+          xb.core.camera,
+        );
+      },
+      (gSnap) => {
+        this.gestureLabel = gSnap.label;
+        if (this.tutorialOpen || this.settingsOpen) {
+          this.pushHud();
+        }
+      },
+    );
+    this.gesture.setSensitivity(this.save.sensitivity);
+    this.gesture.setCalibration(this.save.calibration);
+
+    // Universal Input Hub (sensor-independent abstraction across 5 hardware/input providers)
+    this.inputHub = new InputHub();
+    this.webcamProvider = new WebcamHandProvider(this.gesture);
+    this.keyTouchProvider = new KeyboardTouchProvider();
+    this.gyroProvider = new PhoneGyroProvider();
+    this.xrInputProvider = new WebXRControllerProvider();
+    this.hwBridgeProvider = new HardwareBridgeProvider();
+    this.inputHub.register(this.webcamProvider);
+    this.inputHub.register(this.keyTouchProvider);
+    this.inputHub.register(this.gyroProvider);
+    this.inputHub.register(this.xrInputProvider);
+    this.inputHub.register(this.hwBridgeProvider);
+
+    // Authoritative multi-room server client (1v1, 4v4 Team Battle up to 8 players, Battle Royale, Spectators)
+    this.authClient = new AuthoritativeRoomClient(
+      (srvSnap) => this.handleServerRoomSnapshot(srvSnap),
+      (events) => this.handleServerEvents(events),
+    );
+
+    // Free peer-to-peer WebRTC multiplayer engine (supports 1v1 & 2-8 player group arenas)
+    this.net = new MultiplayerManager(
+      (msg) => this.handleNetMessage(msg),
+      () => this.pushHud(),
+      () => {
+        // Exchange fighter identity & style immediately on DataChannel open
+        this.net.send({
+          type: 'player_meta',
+          name:
+            this.playerRig.getVrmInfo()?.name ||
+            this.save.fighterProfile.name ||
+            this.net.localName ||
+            'Fighter',
+          styleId: this.styleId,
+          arenaId: this.arenaId,
+        });
+      },
+    );
+    this.net.setLocalProfile(this.save.fighterProfile.name, this.styleId);
+
+    // Game Shell HUD
+    this.hud = new GameHUD({
+      onStartDuel: (id) => {
+        this.sound.unlock();
+        this.mode = 'solo';
+        if (id !== this.arenaId) this.loadArena(id);
+        this.startMatch(GamePhase.PLAYING);
+      },
+      onStartArcade: () => {
+        this.sound.unlock();
+        this.mode = 'arcade';
+        this.arcadeStage = 1;
+        this.score = 0;
+        this.loadArena(ARENA_ORDER[0]);
+        this.startMatch(GamePhase.PLAYING);
+        this.triggerCallout('ARCADE · STAGE 1');
+      },
+      onStartTraining: () => {
+        this.sound.unlock();
+        this.mode = 'solo';
+        this.loadArena(ArenaId.TRAINING_VILLAGE);
+        this.startMatch(GamePhase.TRAINING);
+      },
+      onStartDailyTrial: () => {
+        this.sound.unlock();
+        this.startDailyTrial();
+      },
+      onStartVersus: (id) => {
+        this.sound.unlock();
+        this.mode = 'versus';
+        if (id !== this.arenaId) this.loadArena(id);
+        this.startMatch(GamePhase.PLAYING);
+      },
+      onSelectDifficulty: (diff) => {
+        this.sound.unlock();
+        this.difficulty = diff;
+        this.save.difficulty = diff;
+        persistSave(this.save);
+        this.loadArena(this.arenaId);
+        this.pushHud();
+      },
+      onSelectGamePack: (pack) => {
+        this.sound.unlock();
+        this.gamePack = pack;
+        this.playerRig?.setGamePack(pack);
+        this.enemyRig?.setGamePack(pack);
+        for (const r of this.remoteRigs.values()) r.setGamePack(pack);
+        this.triggerCallout(`${GAME_PACKS[pack].name.toUpperCase()} PACK`);
+        this.pushHud();
+      },
+      onUpdateCustomAbilities: (abilities) => {
+        this.save.customAbilities = sanitizeCustomAbilities(abilities);
+        persistSave(this.save);
+        this.customSeqHistory = [];
+        this.customProgressSnap = null;
+        this.pushHud();
+      },
+      onSelectArena: (id) => {
+        this.sound.unlock();
+        if (!this.save.unlockedArenas.includes(id)) return;
+        this.loadArena(id);
+        this.save.selectedArena = id;
+        persistSave(this.save);
+        if (this.phase !== GamePhase.TITLE) {
+          this.startMatch(this.phase === GamePhase.EXPLORE ? GamePhase.EXPLORE : GamePhase.PLAYING);
+        }
+        this.pushHud();
+      },
+      onSelectStyle: (id) => {
+        this.sound.unlock();
+        if (!this.save.unlockedStyles.includes(id)) return;
+        this.styleId = id;
+        this.save.selectedStyle = id;
+        persistSave(this.save);
+        this.applyPlayerCustomization();
+        const st = STYLES[id];
+        this.triggerCallout(`${st.name.toUpperCase()} STYLE`);
+        this.pushHud();
+      },
+      onUpdateFighterProfile: (profile) => {
+        this.save.fighterProfile = clampFighterProfile(profile);
+        persistSave(this.save);
+        this.applyPlayerCustomization();
+        this.pushHud();
+      },
+      onToggleCamera: () => {
+        this.sound.unlock();
+        this.gesture.toggle();
+      },
+      onToggleMute: () => {
+        this.sound.unlock();
+        this.save.muted = !this.save.muted;
+        this.sound.setMuted(this.save.muted);
+        if (!this.save.muted) this.sound.playUiConfirm();
+        persistSave(this.save);
+        this.pushHud();
+      },
+      onSfxVolumeChange: (val) => {
+        this.sound.unlock();
+        this.save.sfxVolume = Math.min(1, Math.max(0, val));
+        this.sound.setSfxVolume(this.save.sfxVolume);
+        persistSave(this.save);
+        this.pushHud();
+      },
+      onAmbianceVolumeChange: (val) => {
+        this.sound.unlock();
+        this.save.ambianceVolume = Math.min(1, Math.max(0, val));
+        this.sound.setAmbianceVolume(this.save.ambianceVolume);
+        persistSave(this.save);
+        this.pushHud();
+      },
+      onTogglePause: () => {
+        if (
+          this.phase === GamePhase.PLAYING ||
+          this.phase === GamePhase.TRAINING ||
+          this.phase === GamePhase.EXPLORE
+        ) {
+          this.phase = GamePhase.PAUSED;
+          this.sound.setAmbianceIntensity('calm');
+          this.pushHud();
+        } else if (this.phase === GamePhase.PAUSED) {
+          this.phase = GamePhase.PLAYING;
+          this.sound.setAmbianceIntensity(
+            this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
+          );
+          this.pushHud();
+        }
+      },
+      onResume: () => {
+        if (this.phase === GamePhase.PAUSED) {
+          this.phase = GamePhase.PLAYING;
+          this.sound.setAmbianceIntensity(
+            this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
+          );
+          this.pushHud();
+        }
+      },
+      onReturnTitle: () => {
+        if (this.mode === 'server_arena') {
+          this.leaveServerRoom();
+        }
+        this.phase = GamePhase.TITLE;
+        this.sound.setAmbianceIntensity('calm');
+        this.resetPositions();
+        this.pushHud();
+      },
+      onRematch: () => {
+        this.sound.unlock();
+        if (this.mode === 'daily') {
+          this.startDailyTrial();
+          return;
+        }
+        if (this.mode === 'online' && this.net.isConnected) {
+          this.net.send({ type: 'rematch' });
+        }
+        this.startMatch(GamePhase.PLAYING);
+      },
+      onNextArena: () => {
+        this.sound.unlock();
+        const idx = ARENA_ORDER.indexOf(this.arenaId);
+        const next = ARENA_ORDER[idx + 1];
+        if (!next) return;
+        if (this.mode === 'arcade') {
+          const prevScore = this.score;
+          this.arcadeStage = Math.min(ARENA_ORDER.length, idx + 2);
+          this.loadArena(next);
+          this.startMatch(GamePhase.PLAYING);
+          this.score = prevScore;
+          this.triggerCallout(`ARCADE · STAGE ${this.arcadeStage}`);
+          this.pushHud();
+        } else if (this.save.unlockedArenas.includes(next)) {
+          this.loadArena(next);
+          this.startMatch(GamePhase.PLAYING);
+        }
+      },
+      onAction: (move, pressed) => {
+        this.sound.unlock();
+        this.handleActionInput(move, pressed);
+      },
+      onSensitivityChange: (val) => {
+        this.save.sensitivity = val;
+        this.gesture.setSensitivity(val);
+        persistSave(this.save);
+      },
+      onCalibrationChange: (cal) => {
+        this.save.calibration = cal;
+        this.gesture.setCalibration(cal);
+        persistSave(this.save);
+      },
+      onToggleInputProvider: (id, enabled) => {
+        this.inputHub.setProviderEnabled(id, enabled);
+        this.pushHud();
+      },
+      onEnableGyro: () => {
+        void this.gyroProvider.requestEnable().then((ok) => {
+          if (ok) {
+            this.triggerCallout('GYRO IMU ACTIVE');
+          }
+          this.pushHud();
+        });
+      },
+      onToggleExplore: () => {
+        this.sound.unlock();
+        if (this.phase === GamePhase.EXPLORE) {
+          this.startMatch(GamePhase.PLAYING);
+        } else {
+          this.phase = GamePhase.EXPLORE;
+          this.triggerCallout('EXPLORE · WALK INTO PORTALS');
+          this.pushHud();
+        }
+      },
+      onPipCanvasReady: (canvas) => {
+        if (this.gesture) this.gesture.attachCanvas(canvas);
+      },
+      onTutorialVisibilityChange: (open) => {
+        this.tutorialOpen = open;
+        this.tutPreviewMove = MoveType.NONE;
+        this.tutPreviewTimer = 0;
+        this.pushHud();
+      },
+      onTutorialPracticeMove: (move) => {
+        this.sound.unlock();
+        this.playTutorialPreview(move);
+      },
+      onTutorialStepComplete: (move) => {
+        this.sound.unlock();
+        this.playTutorialPreview(move);
+        this.sound.playComboMultiplier(4);
+      },
+      onSettingsVisibilityChange: (open) => {
+        this.settingsOpen = open;
+        this.gesture.setCalibrationOverlay(open);
+        this.pushHud();
+      },
+      onTestAudio: () => {
+        this.sound.unlock();
+        this.sound.playHit('right', 3, 0);
+      },
+      onLoadVrm: async (slot, file) => {
+        const { controller, buffer } = await VrmAvatarController.loadFromFile(file);
+        this.attachLoadedVrm(slot, controller);
+        await this.vrmStore.saveSlot({
+          slot,
+          kind: 'file',
+          fileName: file.name,
+          buffer,
+          savedAt: Date.now(),
+        });
+        this.sound.playUiConfirm();
+        this.pushHud();
+      },
+      onLoadVrmPreset: async (slot, presetId) => {
+        const controller = await VrmAvatarController.loadPreset(presetId);
+        this.attachLoadedVrm(slot, controller);
+        await this.vrmStore.saveSlot({
+          slot,
+          kind: 'preset',
+          fileName: `${presetId}.vrm`,
+          presetId,
+          savedAt: Date.now(),
+        });
+        this.sound.playUiConfirm();
+        this.pushHud();
+      },
+      onLoadVrmUrl: async (slot, url) => {
+        const { controller, buffer } = await VrmAvatarController.loadFromUrl(url);
+        this.attachLoadedVrm(slot, controller);
+        await this.vrmStore.saveSlot({
+          slot,
+          kind: 'file',
+          fileName: controller.info.name,
+          buffer,
+          savedAt: Date.now(),
+        });
+        this.sound.playUiConfirm();
+        this.pushHud();
+      },
+      onToggleAutoAiVrm: (enabled) => {
+        this.autoAiVrm = enabled;
+        this.vrmStore.setAutoAiEnabled(enabled);
+        if (!this.p2PinnedCustomVrm) {
+          if (enabled) {
+            void this.syncArenaAiVrm(this.arenaId);
+          } else {
+            this.aiVrmLoadSeq++;
+            this.enemyRig?.detachVrm(true);
+            this.p2CustomVrm = null;
+            this.pushHud();
+          }
+        } else {
+          this.pushHud();
+        }
+      },
+      onDownloadPresetVrm: async (presetId) => {
+        const buf = await createPresetVrmBuffer(presetId);
+        const blob = new Blob([buf], { type: 'model/gltf-binary' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${presetId}.vrm`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        this.sound.playUiConfirm();
+      },
+      onResetVrm: (slot) => {
+        if (slot === 'p1') {
+          this.playerRig.detachVrm(true);
+        } else {
+          const wasPinned = this.p2PinnedCustomVrm;
+          this.aiVrmLoadSeq++;
+          this.p2PinnedCustomVrm = false;
+          this.enemyRig.detachVrm(true);
+          this.p2CustomVrm = null;
+          if (!wasPinned && this.autoAiVrm) {
+            this.autoAiVrm = false;
+            this.vrmStore.setAutoAiEnabled(false);
+          } else if (wasPinned && this.autoAiVrm) {
+            void this.syncArenaAiVrm(this.arenaId);
+          }
+        }
+        void this.vrmStore.clearSlot(slot);
+        this.sound.playUiConfirm();
+        this.pushHud();
+      },
+      onCreateOnlineRoom: async () => {
+        this.sound.unlock();
+        return this.net.createRoom();
+      },
+      onJoinOnlineByCode: async (code) => {
+        this.sound.unlock();
+        return this.net.joinByRoomCode(code);
+      },
+      onJoinOnlineOffer: async (tok) => {
+        this.sound.unlock();
+        return this.net.joinWithOffer(tok);
+      },
+      onAcceptOnlineAnswer: async (tok) => {
+        this.sound.unlock();
+        return this.net.acceptAnswer(tok);
+      },
+      onSetOnlineName: (name) => {
+        this.net.setLocalName(name);
+      },
+      onSetOnlineWsUrl: (url) => {
+        this.net.setWsUrl(url);
+      },
+      onStartOnlineMatch: () => {
+        this.sound.unlock();
+        this.mode = 'online';
+        this.net.send({
+          type: 'player_meta',
+          name: this.net.localName || this.save.fighterProfile.name || 'Host',
+          styleId: this.styleId,
+          arenaId: this.arenaId,
+        });
+        this.net.send({ type: 'start_match' });
+        this.startMatch(GamePhase.PLAYING);
+      },
+      onRotateOnlineChallenger: () => {
+        this.net.rotateNextChallenger();
+        this.pushHud();
+      },
+      onDisconnectOnline: () => {
+        this.net.disconnect();
+        if (this.mode === 'online') {
+          this.mode = 'solo';
+          this.phase = GamePhase.TITLE;
+          this.sound.setAmbianceIntensity('calm');
+        }
+        this.pushHud();
+      },
+      onServerCreateRoom: (mode, gamePack) => {
+        this.sound.unlock();
+        this.gamePack = gamePack;
+        this.authClient.connectAndJoin({
+          action: 'create',
+          mode,
+          gamePack,
+          name: this.save.fighterProfile.name || 'Fighter',
+          styleId: this.styleId,
+        });
+      },
+      onServerJoinRoom: (roomCode, spectate) => {
+        this.sound.unlock();
+        this.authClient.connectAndJoin({
+          action: 'join',
+          roomCode,
+          mode: '4v4',
+          gamePack: this.gamePack,
+          name: this.save.fighterProfile.name || 'Fighter',
+          styleId: this.styleId,
+          spectate,
+        });
+      },
+      onServerSwitchTeam: (team) => {
+        this.authClient.switchTeam(team);
+      },
+      onServerStartMatch: () => {
+        this.sound.unlock();
+        this.authClient.startRoomMatch();
+      },
+      onServerLeaveRoom: () => {
+        this.leaveServerRoom();
+        this.pushHud();
+      },
+      onServerListRooms: () => this.authClient.listRooms(),
+      onStudioOverlayChange: (open) => {
+        this.studioOpen = open;
+        this.pushHud();
+      },
+      onWatchReplay: (id) => {
+        this.sound.unlock();
+        this.startReplayPlayback(id);
+      },
+      onToggleReplayStar: (id) => {
+        void this.handleToggleReplayStar(id);
+      },
+      onDeleteReplay: (id) => {
+        void this.replayStore.remove(id).then(() => this.pushHud());
+      },
+      onReplayTogglePlay: () => {
+        this.sound.unlock();
+        if (this.phase === GamePhase.REPLAY && this.activeReplay) {
+          if (this.replayTime >= this.activeReplay.durationSec - 0.02 && !this.replayPlaying) {
+            this.seekReplay(0);
+          }
+          this.replayPlaying = !this.replayPlaying;
+          this.pushHud();
+        }
+      },
+      onReplaySeek: (timeSec) => {
+        this.seekReplay(timeSec);
+      },
+      onReplaySpeed: (speed) => {
+        this.replaySpeed = speed;
+        this.pushHud();
+      },
+      onReplayCameraAngle: (angle) => {
+        this.replayCameraAngle = angle;
+        this.replayDirectorTimer = 0;
+        this.pushHud();
+      },
+      onReplayExit: () => {
+        this.exitReplayPlayback();
+      },
+    });
+
+    window.addEventListener('keydown', this.onKeyDownBound);
+    window.addEventListener('keyup', this.onKeyUpBound);
+    window.addEventListener('blur', this.onBlurBound);
+    window.addEventListener('pointerdown', this.onPointerDownBound, { passive: true });
+
+    // Snap camera immediately to hero framing on first frame
+    if (xb.core.camera instanceof THREE.PerspectiveCamera) {
+      this.baseCamFov = xb.core.camera.fov;
+    }
+    xb.core.camera.position.set(0, 2.55, 5.6);
+    xb.core.camera.lookAt(0, 1.2, 0);
+
+    void this.replayStore.init().then(() => this.pushHud());
+    void this.restoreSavedVrms();
+    this.pushHud();
+
+    // Auto-open Online Room modal when arriving via a ?room=CODE or ?invite=TOKEN link
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const roomParam = params.get('room');
+      const inviteParam = params.get('invite') || undefined;
+      if (roomParam || inviteParam) {
+        this.hud.openOnlineInvite(roomParam || '', inviteParam);
+      }
+    } catch {
+      // Ignore URL parsing errors
+    }
+  }
+
+  // XR Pinch parity for desktop click or headset pinch
+  onSelectEnd() {
+    if (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING) {
+      this.sound.unlock();
+      this.queuePlayerAttack(Math.random() < 0.5 ? MoveType.LEFT_PUNCH : MoveType.RIGHT_PUNCH);
+    }
+  }
+
+  private loadArena(id: ArenaId): void {
+    if (this.arena) {
+      this.remove(this.arena.group);
+      this.arena.dispose();
+    }
+    if (this.enemyRig) {
+      if (this.p2CustomVrm) {
+        if (this.p2PinnedCustomVrm) {
+          this.enemyRig.detachVrm(false);
+        } else {
+          this.enemyRig.detachVrm(true);
+          this.p2CustomVrm = null;
+        }
+      }
+      this.remove(this.enemyRig.root);
+      this.enemyRig.dispose();
+    }
+
+    this.arenaId = id;
+    const cfg = ARENAS[id];
+    this.arena = buildArenaEnvironment(id, this.textures, this.save.unlockedArenas);
+    this.add(this.arena.group);
+
+    // Match fog, sky & lighting to arena mood
+    xb.scene.background = new THREE.Color(cfg.fogColor);
+    xb.scene.fog = new THREE.FogExp2(cfg.fogColor, cfg.fogDensity);
+    this.keyLight.color.setHex(cfg.keyColor);
+    this.keyLight.intensity = cfg.keyIntensity;
+    this.hemiLight.color.setHex(cfg.hemiSky);
+    this.hemiLight.groundColor.setHex(cfg.hemiGround);
+    this.hemiLight.intensity = cfg.hemiIntensity;
+    this.rimLight.color.setHex(id === ArenaId.DARK_ARENA ? 0xff6e3a : 0xaad0ff);
+
+    // Create opponent rig (Boss Vaelor is larger & armored!)
+    const isBoss = id === ArenaId.DARK_ARENA;
+    this.enemyRig = new FighterRig(cfg.opponentPalette, this.textures, {
+      isBoss,
+      scale: isBoss ? 1.14 : 1.0,
+      name: `Opponent_${cfg.opponentName}`,
+    });
+    this.enemyRig.setGamePack(this.gamePack);
+    if (this.p2CustomVrm && this.p2PinnedCustomVrm) {
+      this.enemyRig.attachVrm(this.p2CustomVrm);
+    } else if (this.autoAiVrm) {
+      void this.syncArenaAiVrm(id);
+    }
+    this.add(this.enemyRig.root);
+
+    const baseHp =
+      id === ArenaId.TRAINING_VILLAGE
+        ? 90
+        : id === ArenaId.MOUNTAIN_DOJO
+          ? 115
+          : id === ArenaId.SKY_SHRINE
+            ? 125
+            : 150;
+    this.enemyMaxHp =
+      this.mode === 'versus'
+        ? PLAYER_MAX_HP
+        : Math.round(baseHp * DIFFICULTIES[this.difficulty].enemyHpMult);
+    this.enemyHp = this.enemyMaxHp;
+    this.ai.reset(cfg.difficulty);
+    this.resetPositions();
+  }
+
+  private attachLoadedVrm(
+    slot: 'p1' | 'p2',
+    avatar: VrmAvatarController,
+    silent = false,
+  ): void {
+    if (slot === 'p1') {
+      this.playerRig.attachVrm(avatar);
+      if (!silent) {
+        this.triggerCallout(`LOADED ${avatar.info.name.toUpperCase()}`);
+      }
+    } else {
+      this.aiVrmLoadSeq++;
+      this.p2PinnedCustomVrm = true;
+      this.p2CustomVrm = avatar;
+      this.enemyRig.attachVrm(avatar);
+      if (!silent) {
+        this.triggerCallout(`AI/P2: ${avatar.info.name.toUpperCase()}`);
+      }
+    }
+  }
+
+  private getArenaPresetVrm(id: ArenaId): VrmPresetId {
+    switch (id) {
+      case ArenaId.TRAINING_VILLAGE:
+        return 'ronin_zero';
+      case ArenaId.MOUNTAIN_DOJO:
+        return 'valkyrie_nova';
+      case ArenaId.SKY_SHRINE:
+        return 'arcane_shade';
+      case ArenaId.DARK_ARENA:
+      default:
+        return 'iron_titan';
+    }
+  }
+
+  private async syncArenaAiVrm(id: ArenaId): Promise<void> {
+    if (this.p2PinnedCustomVrm || !this.autoAiVrm) return;
+    const seq = ++this.aiVrmLoadSeq;
+    const presetId = this.getArenaPresetVrm(id);
+    try {
+      const avatar = await VrmAvatarController.loadPreset(presetId);
+      if (seq !== this.aiVrmLoadSeq || this.p2PinnedCustomVrm || !this.autoAiVrm) {
+        avatar.dispose();
+        return;
+      }
+      if (this.p2CustomVrm && !this.p2PinnedCustomVrm) {
+        this.enemyRig?.detachVrm(true);
+      }
+      this.p2CustomVrm = avatar;
+      this.enemyRig?.attachVrm(avatar);
+      this.pushHud();
+    } catch {
+      // Fall back silently to stylized arena rig if preset generation fails
+    }
+  }
+
+  private async restoreSavedVrms(): Promise<void> {
+    const [p1Rec, p2Rec] = await Promise.all([
+      this.vrmStore.loadSlot('p1'),
+      this.vrmStore.loadSlot('p2'),
+    ]);
+    if (p1Rec) {
+      try {
+        const avatar =
+          p1Rec.kind === 'preset' && p1Rec.presetId
+            ? await VrmAvatarController.loadPreset(p1Rec.presetId)
+            : p1Rec.buffer
+              ? await VrmAvatarController.loadFromBuffer(p1Rec.buffer, p1Rec.fileName)
+              : null;
+        if (avatar) this.attachLoadedVrm('p1', avatar, true);
+      } catch {
+        // Ignore stale stored VRM
+      }
+    }
+    if (p2Rec) {
+      try {
+        const avatar =
+          p2Rec.kind === 'preset' && p2Rec.presetId
+            ? await VrmAvatarController.loadPreset(p2Rec.presetId)
+            : p2Rec.buffer
+              ? await VrmAvatarController.loadFromBuffer(p2Rec.buffer, p2Rec.fileName)
+              : null;
+        if (avatar) this.attachLoadedVrm('p2', avatar, true);
+      } catch {
+        // Ignore stale stored VRM
+      }
+    } else if (this.autoAiVrm && !this.p2CustomVrm) {
+      await this.syncArenaAiVrm(this.arenaId);
+    }
+    this.pushHud();
+  }
+
+  private applyPlayerCustomization(): void {
+    const prof = this.save.fighterProfile;
+    const style = STYLES[this.styleId];
+    this.playerRig?.setCustomPalette(
+      prof.giColor,
+      prof.wrapColor,
+      style.gloveColor,
+      style.auraColor,
+    );
+    this.net?.setLocalProfile(prof.name, this.styleId);
+  }
+
+  private getPlayerStatMultipliers() {
+    const s = this.save.fighterProfile.stats;
+    return {
+      dmgMult: 1 + s.power * 0.05,
+      spdMult: 1 + s.speed * 0.04,
+      guardBonus: s.guard * 0.025,
+      guardPostureResist: Math.max(0.65, 1 - s.guard * 0.06),
+      chiMult: 1 + s.chi * 0.06,
+    };
+  }
+
+  private resetPositions(): void {
+    this.playerPos.set(0, 0, 1.35);
+    this.enemyPos.set(0, 0, -1.05);
+    this.playerRig.root.position.copy(this.playerPos);
+    this.enemyRig.root.position.copy(this.enemyPos);
+    this.playerRig.root.lookAt(this.enemyPos.x, 0, this.enemyPos.z);
+    this.enemyRig.root.lookAt(this.playerPos.x, 0, this.playerPos.z);
+  }
+
+  private resetRoundState(): void {
+    this.playerHp = PLAYER_MAX_HP;
+    this.playerChi = this.phase === GamePhase.TRAINING ? 65 : 25;
+    this.enemyMaxHp =
+      this.mode === 'versus'
+        ? PLAYER_MAX_HP
+        : Math.round(
+            (this.arenaId === ArenaId.TRAINING_VILLAGE
+              ? 90
+              : this.arenaId === ArenaId.MOUNTAIN_DOJO
+                ? 115
+                : this.arenaId === ArenaId.SKY_SHRINE
+                  ? 125
+                  : 150) * DIFFICULTIES[this.difficulty].enemyHpMult,
+          );
+    this.enemyHp = this.enemyMaxHp;
+    this.enemyChi = 25;
+    this.playerGuard = 0;
+    this.enemyGuard = 0;
+    this.playerDamageFlash = 0;
+    this.roundTimer = ROUND_DURATION_SECONDS;
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.enemyComboCount = 0;
+    this.enemyComboTimer = 0;
+    this.playerMove = MoveType.NONE;
+    this.playerMoveTimer = 0;
+    this.playerMoveHitDone = false;
+    this.playerHitstunTimer = 0;
+    this.p1ParryTimer = 0;
+    this.p1ParryAnimTimer = 0;
+    this.p1DodgeTimer = 0;
+    this.p1ChainStage = 0;
+    this.p1FinisherWindowTimer = 0;
+    this.p1FinisherReady = false;
+    this.p1MoveIsFinisher = false;
+    this.p1MoveBranch = 'none';
+    this.p1CounterVulnTimer = 0;
+    this.enemyMove = MoveType.NONE;
+    this.enemyMoveTimer = 0;
+    this.enemyMoveHitDone = false;
+    this.enemyHeldBlock = false;
+    this.enemyHeldStrongGuard = false;
+    this.enemyHitstunTimer = 0;
+    this.p2ParryTimer = 0;
+    this.p2ParryAnimTimer = 0;
+    this.p2DodgeTimer = 0;
+    this.enemyLastPunches = [];
+    this.enemyFinisherReady = false;
+    this.enemyMoveIsFinisher = false;
+    this.enemyCounterVulnTimer = 0;
+    this.enemyTelegraphKind = 'none';
+    this.bossCutsceneTimer = 0;
+    this.hitstopTimer = 0;
+    this.shakeIntensity = 0;
+    this.camZoomBoost = 0;
+    this.enemyAnimProgress = 0;
+    this.playerKoProgress = 0;
+    this.customSeqHistory = [];
+    this.customProgressSnap = null;
+    this.customSeqTimeoutTimer = 0;
+    this.packVfx?.clear();
+    this.ai.reset(ARENAS[this.arenaId].difficulty);
+    this.resetPositions();
+  }
+
+  private startMatch(targetPhase: GamePhase): void {
+    if (this.mode !== 'server_arena') {
+      this.clearRemoteRigs();
+      this.enemyRig.root.visible = true;
+      this.playerRig.root.visible = true;
+    }
+    this.keyTouchProvider?.setAllowArrows(this.mode !== 'versus');
+    this.phase = targetPhase;
+    this.roundNumber = 1;
+    this.playerRounds = 0;
+    this.enemyRounds = 0;
+    this.roundBanner = '';
+    this.pendingRoundWinner = null;
+    this.score = 0;
+    this.hitsLanded = 0;
+    this.hitsBlocked = 0;
+    this.unlockMessage = '';
+    this.resetRoundState();
+    if (targetPhase === GamePhase.TRAINING) {
+      this.sound.setAmbianceIntensity('calm');
+      this.training = {
+        leftPunch: false,
+        rightPunch: false,
+        block: false,
+        strongGuard: false,
+        special: false,
+      };
+      this.triggerCallout('TRAINING DOJO');
+    } else {
+    this.sound.setAmbianceIntensity('combat');
+      this.sound.playGong(true);
+      this.triggerCallout(this.mode === 'versus' ? 'VERSUS · ROUND 1!' : 'ROUND 1 · FIGHT!');
+      if (this.mode !== 'daily' && this.mode !== 'server_arena') {
+        const cfg = ARENAS[this.arenaId];
+        const prof = this.save.fighterProfile;
+        this.replayRecorder.start({
+          arenaId: this.arenaId,
+          mode: this.mode,
+          difficulty: this.difficulty,
+          styleId: this.styleId,
+          gamePack: this.gamePack,
+          playerName: this.playerRig.getVrmInfo()?.name || prof.name || 'Challenger',
+          playerGi: prof.giColor,
+          playerWrap: prof.wrapColor,
+          opponentName:
+            this.mode === 'online'
+              ? this.net.peerName || 'Friend'
+              : this.mode === 'versus'
+                ? 'Player 2'
+                : cfg.opponentName,
+        });
+        this.lastRecordedReplay = null;
+        this.lastReplaySaved = false;
+        this.replayRecorder.pushEvent({
+          kind: 'gong',
+          x: 0,
+          y: 1.3,
+          z: 0,
+          text: 'ROUND 1',
+          callout: this.mode === 'versus' ? 'VERSUS · ROUND 1!' : 'ROUND 1 · FIGHT!',
+        });
+        this.captureReplayFrame(0, true);
+      } else {
+        this.replayRecorder.stop();
+      }
+    }
+    this.pushHud();
+  }
+
+  private spawnWorldPopup(
+    worldPos: THREE.Vector3,
+    text: string,
+    kind: FloatingPopupEvent['kind'],
+    sub?: string,
+  ): void {
+    this._projVec.copy(worldPos).project(xb.core.camera);
+    const sx = (this._projVec.x * 0.5 + 0.5) * 100;
+    const sy = (-this._projVec.y * 0.5 + 0.5) * 100;
+    this.hud.spawnPopup({
+      id: this.popupSeq++,
+      text,
+      sub,
+      kind,
+      screenX: sx + (Math.random() - 0.5) * 4,
+      screenY: sy - 4 + (Math.random() - 0.5) * 3,
+    });
+  }
+
+  private triggerCallout(text: string): void {
+    this.callout = text;
+    this.calloutId++;
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    if (e.repeat && (e.code === 'Space' || e.code === 'Enter')) return;
+    const code = e.code;
+    this.heldKeys.add(code);
+    this.keyTouchProvider?.setKeyState(code, true);
+
+    if (this.settingsOpen || this.studioOpen) {
+      if (code === 'Escape' && this.settingsOpen) {
+        this.hud.closeSettings();
+      }
+      return;
+    }
+
+    if (this.phase === GamePhase.TITLE) {
+      if (this.tutorialOpen) {
+        if (code === 'Escape') {
+          this.hud.closeTutorial();
+          return;
+        }
+        this.sound.unlock();
+        if (code === 'KeyJ') {
+          this.playTutorialPreview(MoveType.LEFT_PUNCH);
+          this.hud.notifyTutorialMove(MoveType.LEFT_PUNCH);
+        } else if (code === 'KeyK') {
+          this.playTutorialPreview(MoveType.RIGHT_PUNCH);
+          this.hud.notifyTutorialMove(MoveType.RIGHT_PUNCH);
+        } else if (code === 'KeyL') {
+          this.playTutorialPreview(MoveType.BLOCK);
+          this.hud.notifyTutorialMove(MoveType.BLOCK);
+        } else if (code === 'KeyG') {
+          this.playTutorialPreview(MoveType.STRONG_GUARD);
+          this.hud.notifyTutorialMove(MoveType.STRONG_GUARD);
+        } else if (code === 'Space') {
+          e.preventDefault();
+          this.playTutorialPreview(MoveType.SPECIAL);
+          this.hud.notifyTutorialMove(MoveType.SPECIAL);
+        }
+        return;
+      }
+      if (code === 'Enter' || code === 'Space') {
+        e.preventDefault();
+        this.sound.unlock();
+        this.startMatch(GamePhase.PLAYING);
+      }
+      return;
+    }
+
+    if (this.phase === GamePhase.REPLAY) {
+      if (code === 'Escape') {
+        this.exitReplayPlayback();
+      } else if (code === 'Space') {
+        e.preventDefault();
+        if (this.activeReplay && this.replayTime >= this.activeReplay.durationSec - 0.02 && !this.replayPlaying) {
+          this.seekReplay(0);
+        }
+        this.replayPlaying = !this.replayPlaying;
+        this.pushHud();
+      } else if (code === 'ArrowLeft') {
+        this.seekReplay(Math.max(0, this.replayTime - 3));
+      } else if (code === 'ArrowRight') {
+        this.seekReplay(Math.min(this.activeReplay?.durationSec ?? 0, this.replayTime + 3));
+      } else if (code === 'KeyC') {
+        const order: ReplayCameraAngle[] = ['director', 'broadcast', 'low_hero', 'orbit', 'shoulder'];
+        const nextIdx = (order.indexOf(this.replayCameraAngle) + 1) % order.length;
+        this.replayCameraAngle = order[nextIdx];
+        this.pushHud();
+      } else if (code === 'Digit1') {
+        this.replayCameraAngle = 'director';
+        this.pushHud();
+      } else if (code === 'Digit2') {
+        this.replayCameraAngle = 'broadcast';
+        this.pushHud();
+      } else if (code === 'Digit3') {
+        this.replayCameraAngle = 'low_hero';
+        this.pushHud();
+      } else if (code === 'Digit4') {
+        this.replayCameraAngle = 'orbit';
+        this.pushHud();
+      } else if (code === 'Digit5') {
+        this.replayCameraAngle = 'shoulder';
+        this.pushHud();
+      }
+      return;
+    }
+
+    if (code === 'Escape') {
+      if (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING || this.phase === GamePhase.EXPLORE) {
+        this.phase = GamePhase.PAUSED;
+        this.pushHud();
+      } else if (this.phase === GamePhase.PAUSED) {
+        this.phase = GamePhase.PLAYING;
+        this.pushHud();
+      }
+      return;
+    }
+
+    if (this.phase !== GamePhase.PLAYING && this.phase !== GamePhase.TRAINING && this.phase !== GamePhase.EXPLORE) {
+      return;
+    }
+
+    this.sound.unlock();
+
+    // Player 1 actions routed through Universal InputHub -> KeyboardTouchProvider
+    if (code === 'KeyJ') {
+      this.keyTouchProvider.pushAction(MoveType.LEFT_PUNCH, true);
+    } else if (code === 'KeyK') {
+      this.keyTouchProvider.pushAction(MoveType.RIGHT_PUNCH, true);
+    } else if (code === 'KeyH') {
+      this.keyTouchProvider.pushAction(MoveType.HEAVY_STRIKE, true);
+    } else if (code === 'KeyQ') {
+      this.keyTouchProvider.pushAction(MoveType.DODGE_LEFT, true);
+    } else if (code === 'KeyE') {
+      this.keyTouchProvider.pushAction(MoveType.DODGE_RIGHT, true);
+    } else if (code === 'Space') {
+      e.preventDefault();
+      this.keyTouchProvider.pushAction(MoveType.SPECIAL, true);
+    }
+
+    // Player 2 local keyboard versus controls
+    if (this.mode === 'versus' && this.phase === GamePhase.PLAYING) {
+      if (code === 'KeyU' || code === 'Numpad1') {
+        this.queueP2Attack(MoveType.LEFT_PUNCH);
+      } else if (code === 'KeyI' || code === 'Numpad2') {
+        this.queueP2Attack(MoveType.RIGHT_PUNCH);
+      } else if (code === 'KeyO' || code === 'Numpad3') {
+        this.queueP2Attack(MoveType.HEAVY_STRIKE);
+      } else if (code === 'Comma') {
+        this.queueP2Attack(MoveType.DODGE_LEFT);
+      } else if (code === 'Period') {
+        this.queueP2Attack(MoveType.DODGE_RIGHT);
+      } else if (code === 'KeyP' || code === 'Numpad4') {
+        if (!this.enemyHeldBlock) {
+          this.sound.playGuardRaise(false);
+          this.p2ParryTimer = PARRY_WINDOW_SEC;
+        }
+        this.enemyHeldBlock = true;
+      } else if (code === 'Semicolon' || code === 'Numpad5') {
+        if (!this.enemyHeldStrongGuard) {
+          this.sound.playGuardRaise(true);
+          this.p2ParryTimer = PARRY_WINDOW_SEC;
+        }
+        this.enemyHeldStrongGuard = true;
+      } else if (code === 'Enter') {
+        e.preventDefault();
+        this.queueP2Attack(MoveType.SPECIAL);
+      }
+    }
+  }
+
+  private handleKeyUp(e: KeyboardEvent): void {
+    this.heldKeys.delete(e.code);
+    this.keyTouchProvider?.setKeyState(e.code, false);
+    if (e.code === 'KeyP' || e.code === 'Numpad4') this.enemyHeldBlock = false;
+    if (e.code === 'Semicolon' || e.code === 'Numpad5') this.enemyHeldStrongGuard = false;
+  }
+
+  private handleBlur(): void {
+    this.heldKeys.clear();
+    this.keyTouchProvider?.clearKeys();
+    this.playerHeldBlock = false;
+    this.playerHeldStrongGuard = false;
+    this.enemyHeldBlock = false;
+    this.enemyHeldStrongGuard = false;
+  }
+
+  private handleActionInput(move: MoveType, pressed: boolean): void {
+    this.keyTouchProvider?.pushAction(move, pressed);
+  }
+
+  private playTutorialPreview(move: MoveType): void {
+    this.tutPreviewMove = move;
+    this.tutPreviewTimer = 0;
+    this.tutPreviewDuration =
+      move === MoveType.SPECIAL
+        ? 0.72
+        : move === MoveType.BLOCK || move === MoveType.STRONG_GUARD
+          ? 0.65
+          : 0.42;
+    const style = STYLES[this.styleId];
+    if (move === MoveType.SPECIAL) {
+      this.sound.playSpecial();
+      this.particles.spawnRing(
+        this._scratchA.copy(this.playerPos).setY(1.2),
+        style.auraColor,
+        4.6,
+      );
+      this.particles.spawnBurst(this._scratchA, style.auraColor, 18, 4.4, 1.1);
+    } else if (move === MoveType.BLOCK || move === MoveType.STRONG_GUARD) {
+      this.sound.playBlock(move === MoveType.STRONG_GUARD);
+      this.particles.spawnRing(
+        this._scratchA.copy(this.playerPos).setY(1.25),
+        move === MoveType.STRONG_GUARD ? 0xf7dc9b : 0x5fb8ff,
+        2.6,
+      );
+    } else {
+      this.sound.playWhoosh(
+        move === MoveType.LEFT_PUNCH ? 1.12 : 0.94,
+        move === MoveType.LEFT_PUNCH ? -0.32 : 0.32,
+      );
+      this.particles.spawnBurst(
+        this._scratchA.copy(this.playerPos).setY(1.3).add(new THREE.Vector3(0, 0, -0.55)),
+        move === MoveType.LEFT_PUNCH ? 0x5fb8ff : 0xffbe55,
+        10,
+        3.4,
+        0.85,
+      );
+    }
+  }
+
+
+
+  private markTraining(key: keyof TrainingChecklist): void {
+    if (this.phase === GamePhase.TRAINING && !this.training[key]) {
+      this.training[key] = true;
+      this.pushHud();
+    }
+  }
+
+  private startDailyTrial(): void {
+    const plan = buildDailyTrialPlan(getLocalDateKey());
+    this.mode = 'daily';
+    this.dailyPlan = plan;
+    this.dailyStageIdx = 0;
+    this.dailyStepIdx = 0;
+    this.dailyMistakeTimer = 0;
+    const firstStage = plan.stages[0];
+    this.dailyTimeLeft = firstStage.timeLimit;
+    this.dailyMinTimeLeft = firstStage.timeLimit;
+    if (this.arenaId !== plan.arenaId) {
+      this.loadArena(plan.arenaId);
+    }
+    this.startMatch(GamePhase.PLAYING);
+    this.roundTimer = this.dailyTimeLeft;
+    this.prepareDailyChiForCurrentStep();
+    this.triggerCallout(`DAILY TRIAL · STAGE 1`);
+    this.pushHud();
+  }
+
+  private prepareDailyChiForCurrentStep(): void {
+    if (this.mode !== 'daily' || !this.dailyPlan) return;
+    const stage = this.dailyPlan.stages[this.dailyStageIdx];
+    const expected = stage?.steps[this.dailyStepIdx];
+    if (expected?.move === MoveType.SPECIAL && this.playerChi < MAX_CHI) {
+      this.playerChi = MAX_CHI;
+    }
+  }
+
+  private advanceDailyTrialStep(move: MoveType): void {
+    if (this.mode !== 'daily' || this.phase !== GamePhase.PLAYING || !this.dailyPlan) return;
+    if (move === MoveType.NONE) return;
+    const stage = this.dailyPlan.stages[this.dailyStageIdx];
+    if (!stage) return;
+    const expected = stage.steps[this.dailyStepIdx];
+    if (!expected) return;
+
+    if (move === expected.move) {
+      this.dailyStepIdx++;
+      this.score += 150 + this.dailyStepIdx * 35;
+      this.sound.playComboMultiplier(Math.min(8, this.dailyStepIdx + 2));
+      this.particles.spawnBurst(
+        this._scratchA.copy(this.playerPos).setY(1.35).add(new THREE.Vector3(0, 0, -0.45)),
+        0x38d9a9,
+        10,
+        3.2,
+        0.8,
+      );
+
+      if (this.dailyStepIdx >= stage.steps.length) {
+        this.dailyMinTimeLeft = Math.min(this.dailyMinTimeLeft, this.dailyTimeLeft);
+        this.score += Math.round(this.dailyTimeLeft * 120);
+        if (this.dailyStageIdx < this.dailyPlan.stages.length - 1) {
+          this.dailyStageIdx++;
+          this.dailyStepIdx = 0;
+          const nextStage = this.dailyPlan.stages[this.dailyStageIdx];
+          this.dailyTimeLeft = nextStage.timeLimit;
+          this.roundTimer = this.dailyTimeLeft;
+          this.sound.playGong(true);
+          this.particles.spawnRing(this._scratchA.copy(this.playerPos).setY(1.2), 0xf7dc9b, 4.8);
+          this.triggerCallout(`STAGE ${this.dailyStageIdx + 1} · ${nextStage.title.toUpperCase()}!`);
+          this.prepareDailyChiForCurrentStep();
+        } else {
+          this.finishMatch(true);
+          return;
+        }
+      } else {
+        this.prepareDailyChiForCurrentStep();
+      }
+      this.pushHud();
+    } else {
+      if (this.dailyStepIdx > 0) {
+        this.sound.playComboBreak();
+      }
+      this.dailyStepIdx = 0;
+      this.dailyMistakeTimer = 0.45;
+      this.triggerCallout(`RESET! NEED ${stage.steps[0].short}`);
+      this.prepareDailyChiForCurrentStep();
+      this.pushHud();
+    }
+  }
+
+  private queuePlayerAttack(move: MoveType): void {
+    if (this.phase !== GamePhase.PLAYING && this.phase !== GamePhase.TRAINING) return;
+    if (this.bossCutsceneTimer > 0) return;
+    if (this.mode === 'online' && this.net.role === 'guest') {
+      this.net.sendAction(move, this.playerPos, this.playerRig.root.rotation.y, true);
+      this.executePlayerMove(move);
+      return;
+    }
+    if (this.mode === 'daily') {
+      this.prepareDailyChiForCurrentStep();
+    }
+    if (move === MoveType.SPECIAL && this.playerChi < MAX_CHI) {
+      this.triggerCallout('CHARGE CHI FIRST');
+      return;
+    }
+    if (this.playerHitstunTimer > 0) return;
+
+    if (this.playerMove !== MoveType.NONE) {
+      // Input buffer for crisp combos
+      this.bufferedMove = move;
+      this.bufferedTimer = 0.22;
+      return;
+    }
+
+    this.executePlayerMove(move);
+  }
+
+  private queueP2Attack(move: MoveType): void {
+    if ((this.mode !== 'versus' && this.mode !== 'online') || this.phase !== GamePhase.PLAYING) return;
+    if (move === MoveType.SPECIAL && this.enemyChi < MAX_CHI) return;
+    if (this.enemyHitstunTimer > 0 || this.enemyMove !== MoveType.NONE) return;
+
+    const data = MOVE_DATA[move];
+    this.enemyMove = move;
+    this.enemyMoveTimer = 0;
+    this.enemyMoveHitDone = false;
+    this.enemyMoveIsFinisher = false;
+    this.enemyMoveDuration = data.windup + data.active + data.recover;
+
+    if (move === MoveType.DODGE_LEFT || move === MoveType.DODGE_RIGHT) {
+      this.p2DodgeTimer = DODGE_DURATION_SEC;
+      this.p2DodgeSide = move === MoveType.DODGE_LEFT ? 'left' : 'right';
+      this.sound.playDodge(move === MoveType.DODGE_LEFT ? -0.35 : 0.35);
+      return;
+    }
+    if (move === MoveType.LEFT_PUNCH || move === MoveType.RIGHT_PUNCH) {
+      if (this.enemyFinisherReady && this.enemyLastPunches[1] !== move) {
+        this.enemyMoveIsFinisher = true;
+        this.enemyFinisherReady = false;
+        this.enemyLastPunches = [];
+      } else {
+        this.enemyLastPunches = [...this.enemyLastPunches.slice(-1), move];
+        this.enemyFinisherReady =
+          this.enemyLastPunches.length === 2 &&
+          this.enemyLastPunches[0] !== this.enemyLastPunches[1];
+      }
+    } else {
+      this.enemyLastPunches = [];
+      this.enemyFinisherReady = false;
+    }
+    if (move === MoveType.SPECIAL) {
+      this.enemyChi = 0;
+      this.sound.playSpecial();
+      this.camZoomBoost = Math.max(this.camZoomBoost, 6.5);
+      this.particles.spawnRing(this._scratchA.copy(this.enemyPos).setY(1.2), 0xff6f4a, 5.2);
+    } else {
+      this.sound.playWhoosh(move === MoveType.LEFT_PUNCH ? 1.04 : 0.88, 0.25);
+    }
+  }
+
+  private executePlayerMove(move: MoveType): void {
+    if (this.mode === 'online' && this.net.role === 'host' && this.net.isConnected) {
+      this.net.sendAction(move, this.playerPos, this.playerRig.root.rotation.y, true);
+    }
+    const style = STYLES[this.styleId];
+    const pack = GAME_PACKS[this.gamePack];
+    const statBoost = this.getPlayerStatMultipliers();
+    const data = MOVE_DATA[move];
+    this.playerMove = move;
+    this.playerMoveTimer = 0;
+    this.playerMoveHitDone = false;
+    this.p1MoveIsFinisher = false;
+    this.p1MoveBranch = 'none';
+    this.playerMoveDuration =
+      (data.windup + data.active + data.recover) /
+      (style.speedMult * statBoost.spdMult * pack.speedMult);
+
+    if (move === MoveType.DODGE_LEFT || move === MoveType.DODGE_RIGHT) {
+      this.p1DodgeTimer = DODGE_DURATION_SEC;
+      this.p1DodgeSide = move === MoveType.DODGE_LEFT ? 'left' : 'right';
+      this.sound.playDodge(move === MoveType.DODGE_LEFT ? -0.35 : 0.35);
+      this.advanceDailyTrialStep(move);
+      return;
+    }
+
+    if (move === MoveType.LEFT_PUNCH) this.markTraining('leftPunch');
+    if (move === MoveType.RIGHT_PUNCH) this.markTraining('rightPunch');
+
+    if (
+      this.p1FinisherReady &&
+      (move === MoveType.LEFT_PUNCH ||
+        move === MoveType.RIGHT_PUNCH ||
+        move === MoveType.HEAVY_STRIKE)
+    ) {
+      this.p1MoveIsFinisher = true;
+      this.p1MoveBranch =
+        move === MoveType.LEFT_PUNCH
+          ? 'tempest'
+          : move === MoveType.RIGHT_PUNCH
+            ? 'solar'
+            : 'seismic';
+      this.p1FinisherReady = false;
+      this.p1ChainStage = 0;
+      this.p1FinisherWindowTimer = 0;
+      if (move === MoveType.HEAVY_STRIKE) {
+        this.playerMoveDuration *= 0.88;
+      }
+    }
+
+    if (move === MoveType.SPECIAL) {
+      this.playerChi = 0;
+      this.markTraining('special');
+      this.sound.playSpecial();
+      this.camZoomBoost = Math.max(this.camZoomBoost, 7.5);
+      this.triggerCallout(`${pack.specialName.toUpperCase()}!`);
+      this.particles.spawnRing(
+        this._scratchA.copy(this.playerPos).setY(1.2),
+        pack.accentHex || style.auraColor,
+        5.5,
+      );
+      if (pack.slamShockwave) {
+        this.particles.spawnRing(
+          this._scratchA.copy(this.playerPos).setY(0.06),
+          pack.accentHex || 0xff6e4a,
+          6.8,
+          false,
+          0.48,
+        );
+      }
+      this.replayRecorder.pushEvent({
+        kind: 'special',
+        x: this.playerPos.x,
+        y: 1.2,
+        z: this.playerPos.z,
+        text: `${pack.specialName.toUpperCase()}!`,
+        color: pack.accentHex || style.auraColor,
+        callout: `${pack.specialName.toUpperCase()}!`,
+      });
+    } else {
+      this.sound.playWhoosh(
+        move === MoveType.HEAVY_STRIKE ? 0.72 : move === MoveType.LEFT_PUNCH ? 1.12 : 0.94,
+        move === MoveType.LEFT_PUNCH ? -0.3 : move === MoveType.RIGHT_PUNCH ? 0.3 : 0,
+      );
+    }
+
+    // Pack signature strike movement & visual trails on swing
+    if (pack.slashArc && move !== MoveType.BLOCK && move !== MoveType.STRONG_GUARD) {
+      const forward = this._scratchA.subVectors(this.enemyPos, this.playerPos).setY(0).normalize();
+      const slashOrigin = this._scratchB
+        .copy(this.playerPos)
+        .addScaledVector(forward, 0.55)
+        .setY(1.26);
+      const tilt =
+        move === MoveType.LEFT_PUNCH
+          ? 0.55
+          : move === MoveType.RIGHT_PUNCH
+            ? -0.55
+            : move === MoveType.SPECIAL
+              ? 0.08
+              : -0.92;
+      const sweepDir = move === MoveType.LEFT_PUNCH ? 1 : -1;
+      this.packVfx.spawnSlashArc(
+        slashOrigin,
+        this.playerRig.root.rotation.y,
+        tilt,
+        move === MoveType.SPECIAL ? 0xfff0b3 : pack.accentHex,
+        move === MoveType.SPECIAL ? 1.35 : move === MoveType.HEAVY_STRIKE ? 1.15 : 0.92,
+        sweepDir,
+      );
+    }
+    if (this.gamePack === 'wrestling_brawl' && (move === MoveType.HEAVY_STRIKE || move === MoveType.SPECIAL)) {
+      const stepDir = this._scratchA.subVectors(this.enemyPos, this.playerPos).setY(0);
+      const d = stepDir.length();
+      if (d > RING_FIGHT_DISTANCE_MIN + 0.15) {
+        stepDir.divideScalar(d);
+        this.playerPos.addScaledVector(stepDir, Math.min(0.45, d - RING_FIGHT_DISTANCE_MIN));
+      }
+    }
+
+    if (this.mode === 'solo') this.ai.recordPlayerMove(move);
+    this.advanceDailyTrialStep(move);
+    this.recordCustomAbilityInput(move);
+  }
+
+  private recordCustomAbilityInput(move: MoveType): void {
+    if (this.mode === 'daily' || this.mode === 'server_arena') return;
+    if (this.phase !== GamePhase.PLAYING && this.phase !== GamePhase.TRAINING) return;
+    if (move === MoveType.NONE || move === MoveType.SPECIAL) return;
+
+    const now = this.simTime;
+    this.customSeqHistory = this.customSeqHistory
+      .filter((entry) => now - entry.time <= 2.6)
+      .slice(-5);
+    this.customSeqHistory.push({ move, time: now });
+    this.customSeqTimeoutTimer = 2.6;
+
+    const enabledAbilities = this.save.customAbilities.filter((a) => a.enabled);
+    if (enabledAbilities.length === 0) {
+      this.customProgressSnap = null;
+      return;
+    }
+
+    const recent = this.customSeqHistory.map((e) => e.move);
+    for (const ability of enabledAbilities) {
+      const seq = ability.sequence;
+      if (recent.length >= seq.length) {
+        let matchedFull = true;
+        for (let i = 0; i < seq.length; i++) {
+          if (recent[recent.length - seq.length + i] !== seq[i]) {
+            matchedFull = false;
+            break;
+          }
+        }
+        if (matchedFull) {
+          this.customSeqHistory = [];
+          this.customProgressSnap = null;
+          this.triggerCustomAbility(ability);
+          return;
+        }
+      }
+    }
+
+    // Track best partial prefix match for subtle HUD indicator
+    let bestMatch: { name: string; matched: number; total: number; colorHex: number } | null = null;
+    for (const ability of enabledAbilities) {
+      const seq = ability.sequence;
+      const maxK = Math.min(seq.length - 1, recent.length);
+      for (let k = maxK; k >= 1; k--) {
+        let ok = true;
+        for (let i = 0; i < k; i++) {
+          if (recent[recent.length - k + i] !== seq[i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          if (!bestMatch || k > bestMatch.matched) {
+            bestMatch = {
+              name: ability.name,
+              matched: k,
+              total: seq.length,
+              colorHex: ability.colorHex,
+            };
+          }
+          break;
+        }
+      }
+    }
+    this.customProgressSnap = bestMatch;
+  }
+
+  private triggerCustomAbility(ability: CustomAbilityDef): void {
+    this.sound.playCustomAbility();
+    this.camZoomBoost = Math.max(this.camZoomBoost, 7.2);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.2);
+    this.triggerCallout(`${ability.name.toUpperCase()}!`);
+    const origin = this._scratchA.copy(this.playerPos).setY(1.2);
+    this.particles.spawnRing(origin, ability.colorHex, 5.6);
+    this.particles.spawnBurst(origin, ability.colorHex, 24, 5.2, 1.2);
+    this.replayRecorder.pushEvent({
+      kind: 'special',
+      x: this.playerPos.x,
+      y: 1.2,
+      z: this.playerPos.z,
+      text: ability.name.toUpperCase(),
+      color: ability.colorHex,
+      callout: `${ability.name.toUpperCase()}!`,
+    });
+
+    if (ability.archetype === 'arcane_volley') {
+      const handOrigin = this.playerRig.getGloveWorldPosition('right', new THREE.Vector3());
+      const speeds = [9.2, 11.2, 13.4];
+      speeds.forEach((spd, idx) => {
+        const launchPos = handOrigin.clone().add(new THREE.Vector3((idx - 1) * 0.28, idx * 0.12, 0));
+        this.packVfx.launchProjectile({
+          owner: 'p1',
+          origin: launchPos,
+          speed: spd,
+          colorHex: ability.colorHex,
+          scale: 1.05,
+          onImpact: (hitPos) => {
+            this.applyDirectSpecialHit(10, ability.name, ability.colorHex, hitPos, false);
+          },
+        });
+      });
+      return;
+    }
+
+    if (ability.archetype === 'meteor_slam') {
+      const groundPos = this._scratchB.copy(this.enemyPos).setY(0.06);
+      this.particles.spawnRing(groundPos, ability.colorHex, 6.5, false, 0.48);
+      this.applyDirectSpecialHit(24, ability.name, ability.colorHex, this.enemyPos.clone().setY(1.25), false);
+      return;
+    }
+
+    if (ability.archetype === 'chi_vampire') {
+      this.playerHp = Math.min(PLAYER_MAX_HP, this.playerHp + 16);
+      this.playerChi = Math.min(MAX_CHI, this.playerChi + 22);
+      this.spawnWorldPopup(
+        this._scratchB.copy(this.playerPos).setY(1.65),
+        '+16 HP',
+        'parry',
+        '+22 CHI',
+      );
+      this.applyDirectSpecialHit(17, ability.name, ability.colorHex, this.enemyPos.clone().setY(1.25), false);
+      return;
+    }
+
+    // armor_shatter
+    this.enemyGuard = 0;
+    this.enemyCounterVulnTimer = 1.35;
+    this.enemyHitstunTimer = 0.85;
+    this.enemyAnimState = 'guard_break';
+    if (this.mode === 'solo' || this.mode === 'arcade') this.ai.forceHitstun(0.9);
+    this.sound.playGuardBreak();
+    this.applyDirectSpecialHit(18, ability.name, ability.colorHex, this.enemyPos.clone().setY(1.25), true);
+  }
+
+  private applyDirectSpecialHit(
+    rawDamage: number,
+    label: string,
+    colorHex: number,
+    impactPos: THREE.Vector3,
+    isBreak: boolean,
+  ): void {
+    const statBoost = this.getPlayerStatMultipliers();
+    const dmg = Math.round(rawDamage * statBoost.dmgMult);
+    if (this.phase === GamePhase.TRAINING || this.mode === 'daily') {
+      this.enemyHp = Math.max(20, this.enemyHp - dmg);
+      if (this.enemyHp <= 25) this.enemyHp = this.enemyMaxHp;
+    } else {
+      this.enemyHp = Math.max(0, this.enemyHp - dmg);
+    }
+    this.hitsLanded++;
+    this.comboCount++;
+    this.comboTimer = COMBO_WINDOW_SEC;
+    this.score += Math.round(dmg * (12 + this.comboCount * 4));
+    this.enemyRig.triggerHitFlash(1.0);
+    this.p2HitFlashed = true;
+    this.enemyHitstunTimer = Math.max(this.enemyHitstunTimer, 0.28);
+    if (!isBreak) {
+      this.enemyAnimState = 'hit';
+      if (this.mode === 'solo' || this.mode === 'arcade') this.ai.forceHitstun(0.32);
+    }
+    this.sound.playPackStrike(this.gamePack, 'heavy', this.comboCount, 0);
+    this.particles.spawnBurst(impactPos, colorHex, 20, 4.8, 1.15);
+    this.particles.spawnRing(impactPos, colorHex, 3.8);
+    this.spawnWorldPopup(impactPos, `-${dmg}`, isBreak ? 'break' : 'finisher', label);
+    this.replayRecorder.pushEvent({
+      kind: isBreak ? 'break' : 'finisher',
+      x: impactPos.x,
+      y: impactPos.y,
+      z: impactPos.z,
+      text: `-${dmg}`,
+      sub: label,
+      color: colorHex,
+    });
+    if (this.phase === GamePhase.PLAYING && this.mode !== 'daily' && this.enemyHp <= 0) {
+      this.finishRound('p1');
+    }
+  }
+
+  private resolvePlayerHit(): void {
+    if (this.mode === 'online' && this.net.role === 'guest') return;
+    const move = this.playerMove;
+    const isFinisher = this.p1MoveIsFinisher;
+    const branch = this.p1MoveBranch;
+    const data = MOVE_DATA[move];
+    const pack = GAME_PACKS[this.gamePack];
+
+    if (pack.projectileMode && move !== MoveType.NONE) {
+      const handSide = move === MoveType.LEFT_PUNCH ? 'left' : 'right';
+      const origin = this.playerRig.getGloveWorldPosition(handSide, new THREE.Vector3());
+      const launchCount = move === MoveType.SPECIAL ? 2 : 1;
+      for (let i = 0; i < launchCount; i++) {
+        const offsetOrigin =
+          launchCount === 1
+            ? origin
+            : origin.clone().add(new THREE.Vector3((i === 0 ? -1 : 1) * 0.25, 0.1, 0));
+        this.packVfx.launchProjectile({
+          owner: 'p1',
+          origin: offsetOrigin,
+          speed: move === MoveType.SPECIAL ? 12.2 : move === MoveType.HEAVY_STRIKE ? 9.2 : 11.0,
+          colorHex: move === MoveType.SPECIAL ? 0xfff0b3 : pack.accentHex,
+          scale: move === MoveType.SPECIAL ? 1.35 : move === MoveType.HEAVY_STRIKE ? 1.2 : 0.95,
+          onImpact: (hitPos) => {
+            this.resolvePlayerStrikeImpact(move, isFinisher, hitPos, branch);
+          },
+        });
+      }
+      return;
+    }
+
+    const dist = this.playerPos.distanceTo(this.enemyPos);
+    if (dist > data.range * pack.rangeMult + 0.35) return;
+    this.resolvePlayerStrikeImpact(move, isFinisher, undefined, branch);
+  }
+
+  private resolvePlayerStrikeImpact(
+    strikeMove: MoveType,
+    isFinisher: boolean,
+    impactOverride?: THREE.Vector3,
+    branch: FinisherBranchId = 'none',
+  ): void {
+    if (strikeMove === MoveType.NONE) return;
+    const data = MOVE_DATA[strikeMove];
+    const pack = GAME_PACKS[this.gamePack];
+    const style = STYLES[this.styleId];
+    const impactPos = impactOverride
+      ? this._scratchA.copy(impactOverride)
+      : this._scratchA.copy(this.enemyPos).lerp(this.playerPos, 0.32).setY(1.28);
+
+    // P2 dodge slip invulnerability
+    if (this.mode === 'versus' && this.p2DodgeTimer > 0) {
+      this.enemyChi = Math.min(MAX_CHI, this.enemyChi + 14);
+      this.p1CounterVulnTimer = 0.75;
+      this.sound.playDodge(0.3);
+      this.spawnWorldPopup(impactPos, 'SLIP!', 'slip', '+14 CHI');
+      this.replayRecorder.pushEvent({
+        kind: 'slip',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: 'SLIP!',
+        sub: '+14 CHI',
+        pan: 0.3,
+      });
+      return;
+    }
+
+    const enemyBlocking =
+      this.mode === 'versus' ? this.enemyHeldBlock || this.enemyHeldStrongGuard : this.ai.isBlocking();
+    const isStrongBlock =
+      this.mode === 'versus' ? this.enemyHeldStrongGuard : this.ai.getDefenseReduction() > 0.7;
+    const guardBroken =
+      enemyBlocking &&
+      ((isFinisher && branch === 'seismic') || ((!!data.guardBreak || isFinisher) && !isStrongBlock));
+
+    // P2 timed parry window
+    if (this.mode === 'versus' && enemyBlocking && this.p2ParryTimer > 0 && strikeMove !== MoveType.SPECIAL) {
+      this.p2ParryTimer = 0;
+      this.p2ParryAnimTimer = 0.32;
+      this.enemyChi = Math.min(MAX_CHI, this.enemyChi + 22);
+      this.p1CounterVulnTimer = 0.85;
+      this.playerHitstunTimer = 0.45;
+      this.playerMove = MoveType.NONE;
+      this.sound.playParry(0.25);
+      this.camZoomBoost = Math.max(this.camZoomBoost, 5.2);
+      this.particles.spawnBurst(impactPos, 0xfff0b3, 18, 4.4, 1.0);
+      this.particles.spawnRing(impactPos, 0xfff0b3, 3.4);
+      this.spawnWorldPopup(impactPos, 'PARRY!', 'parry', 'COUNTER!');
+      this.replayRecorder.pushEvent({
+        kind: 'parry',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: 'PARRY!',
+        sub: 'COUNTER!',
+        color: 0xfff0b3,
+        pan: 0.25,
+      });
+      return;
+    }
+
+    if (enemyBlocking && !guardBroken) {
+      if (!isFinisher) {
+        this.p1ChainStage = 0;
+        this.p1FinisherReady = false;
+        this.p1FinisherWindowTimer = 0;
+      }
+      const red = this.mode === 'versus' ? (isStrongBlock ? 0.86 : 0.7) : this.ai.getDefenseReduction();
+      const chip = Math.max(1, Math.round(data.damage * (1 - red) * 0.6));
+      this.enemyGuard = Math.min(MAX_GUARD, this.enemyGuard + (strikeMove === MoveType.HEAVY_STRIKE ? 34 : 16));
+      if (this.enemyGuard >= MAX_GUARD) {
+        this.enemyGuard = 0;
+        this.enemyHitstunTimer = 0.72;
+        this.enemyCounterVulnTimer = 1.05;
+        this.enemyAnimState = 'guard_break';
+        if (this.mode === 'solo' || this.mode === 'arcade') this.ai.forceHitstun(0.9);
+        this.sound.playGuardBreak();
+        this.camZoomBoost = Math.max(this.camZoomBoost, 6.2);
+        this.particles.spawnBurst(impactPos, 0xff8f3a, 24, 5.2, 1.2);
+        this.particles.spawnRing(impactPos, 0xff8f3a, 4.2);
+        this.spawnWorldPopup(impactPos, 'CRUSH!', 'break', 'GUARD CRUSH');
+        this.triggerCallout('GUARD CRUSH!');
+        this.replayRecorder.pushEvent({
+          kind: 'break',
+          x: impactPos.x,
+          y: impactPos.y,
+          z: impactPos.z,
+          text: 'CRUSH!',
+          sub: 'GUARD CRUSH',
+          color: 0xff8f3a,
+          callout: 'GUARD CRUSH!',
+        });
+        return;
+      }
+      this.enemyHp = Math.max(this.phase === GamePhase.TRAINING ? 10 : 0, this.enemyHp - chip);
+      this.playerChi = Math.min(MAX_CHI, this.playerChi + 5 * style.chiGainMult);
+      const blockPan =
+        strikeMove === MoveType.LEFT_PUNCH
+          ? -0.25
+          : strikeMove === MoveType.RIGHT_PUNCH
+            ? 0.25
+            : 0;
+      this.sound.playBlock(isStrongBlock, blockPan);
+      this.particles.spawnBurst(impactPos, 0x70d0ff, 12, 3.4, 0.85);
+      this.particles.spawnRing(impactPos, 0x70d0ff, 2.2);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.06);
+      this.spawnWorldPopup(impactPos, `-${chip}`, 'block', 'BLOCKED');
+      this.triggerCallout('BLOCKED');
+      this.replayRecorder.pushEvent({
+        kind: 'block',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: `-${chip}`,
+        sub: 'BLOCKED',
+        color: 0x70d0ff,
+        pan: blockPan,
+      });
+      return;
+    }
+
+    const statBoost = this.getPlayerStatMultipliers();
+    let dmg = data.damage * style.damageMult * statBoost.dmgMult * pack.damageMult;
+    const isCrit = this.enemyCounterVulnTimer > 0;
+    const activeBranch: FinisherBranchId = isFinisher ? (branch !== 'none' ? branch : 'solar') : 'none';
+    const branchLabel =
+      activeBranch === 'tempest'
+        ? 'TEMPEST VORTEX'
+        : activeBranch === 'seismic'
+          ? 'SEISMIC BREAKER'
+          : activeBranch === 'solar'
+            ? 'SOLAR OVERHAND'
+            : style.finisherName;
+    const branchColor =
+      activeBranch === 'tempest'
+        ? 0x3ef2ff
+        : activeBranch === 'seismic'
+          ? 0xffa83b
+          : activeBranch === 'solar'
+            ? 0xffdf70
+            : pack.accentHex || style.auraColor;
+
+    if (isFinisher) {
+      if (activeBranch === 'tempest') {
+        dmg *= 1.65;
+        this.playerChi = Math.min(MAX_CHI, this.playerChi + 26);
+        this.playerHp = Math.min(PLAYER_MAX_HP, this.playerHp + 8);
+        this.spawnWorldPopup(
+          this._scratchB.copy(this.playerPos).setY(1.75),
+          '+8 HP',
+          'parry',
+          '+26 CHI',
+        );
+      } else if (activeBranch === 'seismic') {
+        dmg *= 1.75;
+        this.enemyGuard = 0;
+        this.enemyCounterVulnTimer = Math.max(this.enemyCounterVulnTimer, 0.95);
+      } else {
+        dmg *= 1.9;
+      }
+    } else {
+      // Advance successful Jab -> Cross -> Jab chain on clean landed hits
+      if (this.p1ChainStage === 0 && strikeMove === MoveType.LEFT_PUNCH) {
+        this.p1ChainStage = 1;
+      } else if (this.p1ChainStage === 1 && strikeMove === MoveType.RIGHT_PUNCH) {
+        this.p1ChainStage = 2;
+      } else if (this.p1ChainStage === 2 && strikeMove === MoveType.LEFT_PUNCH) {
+        this.p1ChainStage = 3;
+        this.p1FinisherReady = true;
+        this.p1FinisherWindowTimer = 2.6;
+        this.sound.playComboMultiplier(5);
+        this.triggerCallout('JAB·CROSS·JAB! CHOOSE FINISHER!');
+      } else if (strikeMove === MoveType.LEFT_PUNCH) {
+        this.p1ChainStage = 1;
+      } else if (this.p1ChainStage < 3) {
+        this.p1ChainStage = 0;
+      }
+    }
+
+    if (isCrit) {
+      dmg *= 1.35;
+      this.enemyCounterVulnTimer = 0;
+    }
+    if (guardBroken || (isFinisher && activeBranch === 'seismic')) {
+      if (guardBroken) dmg *= 1.18;
+      this.sound.playGuardBreak();
+      this.triggerCallout(isFinisher ? `${branchLabel}! CRUSH!` : 'GUARD BREAK!');
+      this.enemyAnimState = 'guard_break';
+      this.enemyHitstunTimer = activeBranch === 'seismic' ? 0.72 : 0.55;
+      this.camZoomBoost = Math.max(this.camZoomBoost, activeBranch === 'seismic' ? 6.6 : 5.5);
+      if (this.mode === 'solo' || this.mode === 'arcade') {
+        this.ai.forceHitstun(activeBranch === 'seismic' ? 0.75 : 0.7);
+      }
+      this.spawnWorldPopup(
+        impactPos,
+        `-${Math.round(dmg)}`,
+        'break',
+        isFinisher ? branchLabel : 'GUARD BREAK!',
+      );
+    } else if (isFinisher) {
+      this.enemyAnimState = 'hit';
+      this.enemyHitstunTimer = 0.45;
+      this.camZoomBoost = Math.max(this.camZoomBoost, 6.4);
+      if (this.mode === 'solo' || this.mode === 'arcade') this.ai.forceHitstun(0.5);
+      this.spawnWorldPopup(impactPos, `-${Math.round(dmg)}`, 'finisher', branchLabel);
+      this.triggerCallout(`${branchLabel}!`);
+    } else {
+      this.enemyAnimState = 'hit';
+      this.enemyHitstunTimer = 0.24;
+      if (this.mode === 'solo') this.ai.forceHitstun(0.32);
+      this.spawnWorldPopup(
+        impactPos,
+        `-${Math.round(dmg)}`,
+        isCrit || strikeMove === MoveType.SPECIAL || strikeMove === MoveType.HEAVY_STRIKE ? 'crit' : 'hit',
+        isCrit ? 'COUNTER CRIT!' : undefined,
+      );
+    }
+
+    const roundDmg = Math.round(dmg);
+    if (this.phase === GamePhase.TRAINING || this.mode === 'daily') {
+      this.enemyHp = Math.max(20, this.enemyHp - roundDmg);
+      if (this.enemyHp <= 25) this.enemyHp = this.enemyMaxHp;
+    } else {
+      this.enemyHp = Math.max(0, this.enemyHp - roundDmg);
+    }
+
+    this.hitsLanded++;
+    this.comboCount++;
+    this.comboTimer = COMBO_WINDOW_SEC;
+    this.score += Math.round(roundDmg * (10 + this.comboCount * 4));
+    this.playerChi = Math.min(
+      MAX_CHI,
+      this.playerChi + data.chiGain * style.chiGainMult * statBoost.chiMult * pack.chiGainMult,
+    );
+
+    this.hitstopTimer = isFinisher ? 0.075 : data.hitstop;
+    this.shakeIntensity = Math.max(
+      this.shakeIntensity,
+      (isFinisher ? 0.45 : data.shake * 2.1) * (pack.slamShockwave ? 1.4 : 1.1),
+    );
+    this.enemyRig.triggerHitFlash(1.0);
+    this.p2HitFlashed = true;
+    const hitKind: ReplayEvent['kind'] = guardBroken
+      ? 'break'
+      : isFinisher
+        ? 'finisher'
+        : isCrit || strikeMove === MoveType.SPECIAL || strikeMove === MoveType.HEAVY_STRIKE
+          ? 'crit'
+          : 'hit';
+    this.replayRecorder.pushEvent({
+      kind: hitKind,
+      x: impactPos.x,
+      y: impactPos.y,
+      z: impactPos.z,
+      text: `-${roundDmg}`,
+      sub: isFinisher ? branchLabel : guardBroken ? 'GUARD BREAK!' : isCrit ? 'COUNTER CRIT!' : undefined,
+      color: isFinisher ? branchColor : strikeMove === MoveType.SPECIAL ? (pack.accentHex || style.auraColor) : pack.accentHex,
+      callout: isFinisher ? `${branchLabel}!` : guardBroken ? 'GUARD BREAK!' : undefined,
+    });
+    if (isFinisher) {
+      this.sound.playFinisherBranch(activeBranch, 0);
+      this.particles.spawnBranchShockwave(activeBranch, impactPos, this.enemyPos);
+    } else {
+      const hitVariant =
+        strikeMove === MoveType.SPECIAL || guardBroken || strikeMove === MoveType.HEAVY_STRIKE
+          ? 'heavy'
+          : strikeMove === MoveType.RIGHT_PUNCH
+            ? 'right'
+            : 'light';
+      const strikePan =
+        strikeMove === MoveType.LEFT_PUNCH
+          ? -0.3
+          : strikeMove === MoveType.RIGHT_PUNCH
+            ? 0.3
+            : 0;
+      this.sound.playPackStrike(this.gamePack, hitVariant, this.comboCount, strikePan);
+    }
+    if (strikeMove === MoveType.HEAVY_STRIKE || strikeMove === MoveType.SPECIAL) {
+      this.camZoomBoost = Math.max(this.camZoomBoost, strikeMove === MoveType.SPECIAL ? 7.5 : 4.8);
+    }
+
+    const burstColor =
+      isFinisher
+        ? branchColor
+        : this.gamePack !== 'hand_combat'
+          ? pack.accentHex
+          : strikeMove === MoveType.SPECIAL
+            ? style.auraColor
+            : 0xffbe55;
+    if (!isFinisher) {
+      this.particles.spawnBurst(
+        impactPos,
+        burstColor,
+        strikeMove === MoveType.SPECIAL ? 28 : 16,
+        strikeMove === MoveType.SPECIAL ? 5.8 : 4.2,
+        strikeMove === MoveType.SPECIAL ? 1.35 : 0.95,
+      );
+      if (pack.slamShockwave && (strikeMove === MoveType.HEAVY_STRIKE || strikeMove === MoveType.SPECIAL)) {
+        this.particles.spawnRing(
+          this._scratchB.copy(this.enemyPos).setY(0.06),
+          pack.accentHex,
+          5.8,
+          false,
+          0.44,
+        );
+      }
+      if (strikeMove === MoveType.SPECIAL || guardBroken || this.comboCount >= 3 || pack.projectileMode) {
+        this.particles.spawnRing(
+          impactPos,
+          this.comboCount >= 8 ? 0xffffff : pack.accentHex,
+          this.comboCount >= 5 ? 4.8 : 3.6,
+        );
+      }
+    }
+
+    if (this.comboCount >= 3 && !isFinisher && !(this.p1ChainStage === 3 && this.p1FinisherReady)) {
+      const prefix =
+        this.comboCount >= 8
+          ? 'UNSTOPPABLE! '
+          : this.comboCount >= 5
+            ? 'BLITZ! '
+            : '';
+      this.triggerCallout(`${prefix}${this.comboCount} HIT COMBO!`);
+    }
+
+    // Subtle knockback impulse
+    const pushDir = this._scratchB.subVectors(this.enemyPos, this.playerPos).setY(0);
+    if (pushDir.lengthSq() > 0.0001) {
+      pushDir.normalize();
+    } else {
+      pushDir.set(0, 0, -1);
+    }
+    const pushDist = isFinisher
+      ? activeBranch === 'solar'
+        ? 0.85
+        : activeBranch === 'seismic'
+          ? 0.68
+          : 0.48
+      : strikeMove === MoveType.SPECIAL
+        ? 0.55
+        : 0.22;
+    this.enemyPos.addScaledVector(pushDir, pushDist);
+
+    if (this.phase === GamePhase.PLAYING && this.mode !== 'daily' && this.enemyHp <= 0) {
+      this.finishRound('p1');
+    }
+  }
+
+  private resolveEnemyAttack(move: MoveType, isP2Finisher = false): void {
+    if (this.mode === 'online' && this.net.role === 'guest') return;
+    const dist = this.playerPos.distanceTo(this.enemyPos);
+    const data = MOVE_DATA[move];
+    if (dist > data.range + 0.4) return;
+
+    const style = STYLES[this.styleId];
+    const impactPos = this._scratchA
+      .copy(this.playerPos)
+      .lerp(this.enemyPos, 0.32)
+      .setY(1.28);
+
+    // P1 Dodge Slip invulnerability window
+    if (this.p1DodgeTimer > 0) {
+      this.playerChi = Math.min(MAX_CHI, this.playerChi + 14 * style.chiGainMult);
+      this.enemyCounterVulnTimer = 0.8;
+      this.sound.playDodge(-0.3);
+      this.camZoomBoost = Math.max(this.camZoomBoost, 3.8);
+      this.spawnWorldPopup(impactPos, 'SLIP!', 'slip', '+14 CHI');
+      this.triggerCallout('SLIPPED! COUNTER!');
+      this.replayRecorder.pushEvent({
+        kind: 'slip',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: 'SLIP!',
+        sub: '+14 CHI',
+        pan: -0.3,
+        callout: 'SLIPPED! COUNTER!',
+      });
+      return;
+    }
+
+    const isStrong = this.playerHeldStrongGuard;
+    const isBlocking = this.playerHeldBlock || isStrong;
+
+    // P1 Timed Parry Window on block/guard raise!
+    if (isBlocking && this.p1ParryTimer > 0 && move !== MoveType.SPECIAL) {
+      this.p1ParryTimer = 0;
+      this.p1ParryAnimTimer = 0.34;
+      this.hitsBlocked++;
+      this.playerChi = Math.min(MAX_CHI, this.playerChi + 22 * style.chiGainMult);
+      this.enemyCounterVulnTimer = 0.9;
+      this.enemyHitstunTimer = 0.6;
+      this.enemyMove = MoveType.NONE;
+      if (this.mode === 'solo') this.ai.forceHitstun(0.85);
+      this.sound.playParry(-0.2);
+      this.hitstopTimer = 0.065;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.14);
+      this.camZoomBoost = Math.max(this.camZoomBoost, 5.4);
+      this.particles.spawnBurst(impactPos, 0xfff0b3, 22, 4.8, 1.1);
+      this.particles.spawnRing(impactPos, 0xfff0b3, 3.8);
+      this.spawnWorldPopup(impactPos, 'PARRY!', 'parry', 'COUNTER!');
+      this.triggerCallout('PERFECT PARRY!');
+      this.replayRecorder.pushEvent({
+        kind: 'parry',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: 'PARRY!',
+        sub: 'COUNTER!',
+        color: 0xfff0b3,
+        pan: -0.2,
+        callout: 'PERFECT PARRY!',
+      });
+      return;
+    }
+
+    const guardBroken = isBlocking && (!!data.guardBreak || isP2Finisher) && !isStrong;
+
+    if (isBlocking && !guardBroken) {
+      const statBoost = this.getPlayerStatMultipliers();
+      const baseRed = Math.min(0.92, style.guardReduction + statBoost.guardBonus);
+      const red = isStrong ? Math.min(0.95, baseRed + 0.14) : baseRed;
+      const chip = Math.max(0, Math.round(data.damage * (1 - red) * 0.5));
+      const postureAdd = (move === MoveType.HEAVY_STRIKE ? 32 : 14) * statBoost.guardPostureResist;
+      this.playerGuard = Math.min(MAX_GUARD, this.playerGuard + postureAdd);
+      if (this.playerGuard >= MAX_GUARD && this.phase === GamePhase.PLAYING) {
+        this.playerGuard = 0;
+        this.playerHitstunTimer = 0.68;
+        this.p1ChainStage = 0;
+        this.p1FinisherReady = false;
+        this.p1FinisherWindowTimer = 0;
+        this.p1CounterVulnTimer = 0.95;
+        this.playerHeldBlock = false;
+        this.playerHeldStrongGuard = false;
+        this.playerDamageFlash = Math.max(this.playerDamageFlash, 0.55);
+        this.sound.playGuardBreak();
+        this.particles.spawnBurst(impactPos, 0xff8f3a, 20, 4.8, 1.1);
+        this.spawnWorldPopup(impactPos, 'CRUSH!', 'break', 'GUARD CRUSH');
+        this.triggerCallout('YOUR GUARD SHATTERED!');
+        return;
+      }
+      if (this.phase === GamePhase.PLAYING) {
+        this.playerHp = Math.max(1, this.playerHp - chip);
+      }
+      this.hitsBlocked++;
+      this.playerChi = Math.min(
+        MAX_CHI,
+        this.playerChi + (isStrong ? 14 : 9) * style.chiGainMult * statBoost.chiMult,
+      );
+      this.sound.playBlock(isStrong, 0);
+      this.particles.spawnBurst(impactPos, isStrong ? 0xf7dc9b : 0x5fb8ff, 14, 3.6, 0.9);
+      this.particles.spawnRing(impactPos, isStrong ? 0xf7dc9b : 0x5fb8ff, 2.4);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.06);
+      this.spawnWorldPopup(impactPos, chip > 0 ? `-${chip}` : '0', 'block', isStrong ? 'GUARD' : 'BLOCK');
+      this.triggerCallout(isStrong ? 'PERFECT GUARD!' : 'BLOCKED');
+      this.replayRecorder.pushEvent({
+        kind: 'block',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: chip > 0 ? `-${chip}` : '0',
+        sub: isStrong ? 'GUARD' : 'BLOCK',
+        color: isStrong ? 0xf7dc9b : 0x5fb8ff,
+      });
+      return;
+    }
+
+    const diffMult = this.mode === 'versus' ? 1.0 : DIFFICULTIES[this.difficulty].aiDamageMult;
+    const arenaScale = this.mode === 'versus' ? 1.0 : 0.8 + ARENAS[this.arenaId].difficulty * 0.14;
+    let dmg = this.phase === GamePhase.TRAINING ? 0 : Math.round(data.damage * arenaScale * diffMult);
+    if (isP2Finisher) dmg = Math.round(dmg * FINISHER_DAMAGE_MULT);
+    const isCrit = this.p1CounterVulnTimer > 0;
+    if (isCrit) {
+      dmg = Math.round(dmg * 1.3);
+      this.p1CounterVulnTimer = 0;
+    }
+
+    this.playerHp = Math.max(0, this.playerHp - dmg);
+    this.playerHitstunTimer = guardBroken ? 0.48 : 0.22;
+    this.playerMove = MoveType.NONE;
+    this.p1ChainStage = 0;
+    this.p1FinisherReady = false;
+    this.p1FinisherWindowTimer = 0;
+    if (this.comboCount >= 3) this.sound.playComboBreak();
+    this.comboCount = 0;
+    this.enemyComboCount++;
+    this.enemyComboTimer = COMBO_WINDOW_SEC;
+    this.enemyChi = Math.min(MAX_CHI, this.enemyChi + data.chiGain);
+    this.hitstopTimer = data.hitstop * 0.85;
+    this.shakeIntensity = Math.max(this.shakeIntensity, data.shake * 1.15);
+    this.playerDamageFlash = Math.min(0.88, Math.max(this.playerDamageFlash, dmg / 30 + 0.25));
+    this.playerRig.triggerHitFlash(1.0);
+    this.p1HitFlashed = true;
+
+    if (guardBroken) {
+      this.sound.playGuardBreak();
+      this.spawnWorldPopup(impactPos, `-${dmg}`, 'break', 'GUARD BROKEN!');
+      this.triggerCallout('GUARD BROKEN!');
+      this.replayRecorder.pushEvent({
+        kind: 'break',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: `-${dmg}`,
+        sub: 'GUARD BROKEN!',
+        color: 0xff8f3a,
+        callout: 'GUARD BROKEN!',
+      });
+    } else {
+      const enemyVariant =
+        move === MoveType.SPECIAL || move === MoveType.HEAVY_STRIKE || isP2Finisher
+          ? 'heavy'
+          : move === MoveType.RIGHT_PUNCH
+            ? 'right'
+            : 'light';
+      const enemyPan =
+        move === MoveType.LEFT_PUNCH
+          ? 0.25
+          : move === MoveType.RIGHT_PUNCH
+            ? -0.25
+            : 0;
+      this.sound.playHit(enemyVariant, this.mode === 'versus' ? this.enemyComboCount : 1, enemyPan);
+      this.spawnWorldPopup(
+        impactPos,
+        `-${dmg}`,
+        isP2Finisher ? 'finisher' : isCrit ? 'crit' : 'enemy',
+        isP2Finisher ? 'FINISHER!' : undefined,
+      );
+      this.replayRecorder.pushEvent({
+        kind: isP2Finisher ? 'finisher' : isCrit ? 'crit' : 'enemy',
+        x: impactPos.x,
+        y: impactPos.y,
+        z: impactPos.z,
+        text: `-${dmg}`,
+        sub: isP2Finisher ? 'FINISHER!' : undefined,
+        color: 0xff5a3c,
+        pan: enemyPan,
+      });
+    }
+    this.particles.spawnBurst(impactPos, 0xff5a3c, 16, 4.4, 1.0);
+
+    if (this.phase === GamePhase.PLAYING && this.mode !== 'daily' && this.playerHp <= 0) {
+      this.finishRound('p2');
+    }
+  }
+
+  private finishRound(winner: 'p1' | 'p2'): void {
+    this.sound.playKo();
+    this.enemyTelegraphKind = 'none';
+    this.camZoomBoost = Math.max(this.camZoomBoost, 8.0);
+    const koPos = winner === 'p1' ? this.enemyPos : this.playerPos;
+    this.replayRecorder.pushEvent({
+      kind: 'ko',
+      x: koPos.x,
+      y: 1.25,
+      z: koPos.z,
+      text: 'K.O.!',
+      color: 0xffd166,
+      callout: winner === 'p1' ? 'K.O.!' : 'DOWN!',
+    });
+    if (winner === 'p1') {
+      this.playerRounds++;
+      this.enemyAnimState = 'ko';
+      this.enemyAnimProgress = 0;
+    } else {
+      this.enemyRounds++;
+      this.playerKoProgress = 0;
+    }
+
+    if (this.playerRounds >= ROUNDS_TO_WIN) {
+      this.finishMatch(true);
+      return;
+    }
+    if (this.enemyRounds >= ROUNDS_TO_WIN) {
+      this.finishMatch(false);
+      return;
+    }
+
+    this.pendingRoundWinner = winner;
+    this.roundBanner =
+      this.mode === 'versus'
+        ? winner === 'p1'
+          ? 'P1 K.O.!'
+          : 'P2 K.O.!'
+        : winner === 'p1'
+          ? 'K.O.!'
+          : 'ROUND LOST';
+    this.roundTransitionTimer = 1.75;
+    this.phase = GamePhase.ROUND_TRANSITION;
+    this.pushHud();
+  }
+
+  private finishMatch(victory: boolean): void {
+    this.sound.setAmbianceIntensity('calm');
+    this.sound.playGong(victory);
+    if (this.mode === 'online' && this.net.role === 'host') {
+      this.net.recordBoutResult(victory ? 'p1' : 'p2');
+    }
+    const isPvE = this.mode === 'solo' || this.mode === 'arcade';
+    const isDaily = this.mode === 'daily';
+    if (isPvE || isDaily) {
+      this.save.totalHits += this.hitsLanded;
+      if (this.comboCount > this.save.bestCombo) this.save.bestCombo = this.comboCount;
+    }
+
+    if (victory) {
+      if (isDaily && this.dailyPlan) {
+        const unlocks = grantDailyTrialRewards(
+          this.save,
+          this.dailyPlan.dateKey,
+          Math.max(0, this.dailyMinTimeLeft),
+        );
+        this.unlockMessage = unlocks.join(' · ');
+      } else if (isPvE) {
+        this.score += Math.round(this.playerHp * 8 + this.roundTimer * 5);
+        this.save.wins += 1;
+        this.save.winStreak += 1;
+        if (this.save.winStreak > this.save.bestStreak) {
+          this.save.bestStreak = this.save.winStreak;
+        }
+        if (this.mode === 'arcade' && this.arcadeStage >= ARENA_ORDER.length) {
+          this.save.arcadeClears += 1;
+        }
+        const unlocks = applyUnlocks(this.save);
+        this.unlockMessage = unlocks.join(' · ');
+      } else {
+        this.unlockMessage = '';
+      }
+      this.enemyAnimState = 'ko';
+      this.victoryTime = 0;
+      this.fireworkTimer = 0.25;
+      this.fireworkCount = 0;
+      this.victoryOrbitAngle = Math.atan2(
+        xb.core.camera.position.x - this.playerPos.x,
+        xb.core.camera.position.z - this.playerPos.z,
+      );
+      this.launchVictoryFirework(true);
+      this.phase = GamePhase.VICTORY;
+    } else {
+      if (isPvE) {
+        this.save.winStreak = 0;
+      }
+      this.unlockMessage = '';
+      this.phase = GamePhase.DEFEAT;
+    }
+
+    if ((isPvE || isDaily) && this.score > this.save.highScore) this.save.highScore = this.score;
+    persistSave(this.save);
+
+    if (this.replayRecorder.isActive()) {
+      this.captureReplayFrame(0.05, true);
+      const finishedReplay = this.replayRecorder.finalize({
+        victory,
+        playerRounds: this.playerRounds,
+        enemyRounds: this.enemyRounds,
+        score: this.score,
+        hitsLanded: this.hitsLanded,
+        hitsBlocked: this.hitsBlocked,
+        finalP1HpPct: this.playerHp / PLAYER_MAX_HP,
+      });
+      if (finishedReplay) {
+        this.lastRecordedReplay = finishedReplay;
+        this.lastReplaySaved = false;
+        void this.replayStore.save(finishedReplay).then((res) => {
+          this.lastReplaySaved = res.saved;
+          this.pushHud();
+        });
+      }
+    }
+
+    this.pushHud();
+  }
+
+  private handleNetMessage(msg: NetMessage): void {
+    if (msg.type === 'start_match') {
+      this.mode = 'online';
+      this.startMatch(GamePhase.PLAYING);
+      return;
+    }
+    if (msg.type === 'rematch') {
+      this.startMatch(GamePhase.PLAYING);
+      return;
+    }
+    if (msg.type === 'combat_action' && this.mode === 'online') {
+      this.enemyPos.set(msg.position[0], msg.position[1], msg.position[2]);
+      if (msg.action === MoveType.BLOCK) {
+        this.enemyHeldBlock = !!msg.pressed;
+        if (msg.pressed) this.p2ParryTimer = PARRY_WINDOW_SEC;
+      } else if (msg.action === MoveType.STRONG_GUARD) {
+        this.enemyHeldStrongGuard = !!msg.pressed;
+        if (msg.pressed) this.p2ParryTimer = PARRY_WINDOW_SEC;
+      } else {
+        this.queueP2Attack(msg.action);
+      }
+      return;
+    }
+    if (msg.type === 'pose' && this.mode === 'online') {
+      this.enemyPos.set(msg.position[0], msg.position[1], msg.position[2]);
+      this.enemyHeldBlock = msg.blocking;
+      this.enemyHeldStrongGuard = msg.strongGuard;
+      return;
+    }
+    if (msg.type === 'state_sync' && this.mode === 'online' && this.net.role === 'guest') {
+      this.enemyHp = msg.p1Hp;
+      this.playerHp = msg.p2Hp;
+      this.enemyChi = msg.p1Chi;
+      this.playerChi = msg.p2Chi;
+      this.enemyGuard = msg.p1Guard;
+      this.playerGuard = msg.p2Guard;
+      this.enemyRounds = msg.p1Rounds;
+      this.playerRounds = msg.p2Rounds;
+      this.roundNumber = msg.roundNumber;
+      this.roundTimer = msg.roundTimer;
+      this.enemyComboCount = msg.p1Combo;
+      this.comboCount = msg.p2Combo;
+      this.enemyFinisherReady = msg.p1Finisher;
+      this.p1FinisherReady = msg.p2Finisher;
+      this.roundBanner = msg.banner;
+      this.enemyPos.set(msg.p1Pos[0], msg.p1Pos[1], msg.p1Pos[2]);
+      if (msg.p2Rounds >= ROUNDS_TO_WIN && this.phase !== GamePhase.VICTORY) {
+        this.finishMatch(true);
+        return;
+      }
+      if (msg.p1Rounds >= ROUNDS_TO_WIN && this.phase !== GamePhase.DEFEAT) {
+        this.finishMatch(false);
+        return;
+      }
+      this.pushHud();
+    }
+  }
+
+  private clearRemoteRigs(): void {
+    for (const rig of this.remoteRigs.values()) {
+      this.remove(rig.root);
+      rig.dispose();
+    }
+    this.remoteRigs.clear();
+    this.remotePositions.clear();
+  }
+
+  private leaveServerRoom(): void {
+    this.authClient?.disconnect();
+    this.clearRemoteRigs();
+    if (this.mode === 'server_arena') {
+      this.mode = 'solo';
+      this.enemyRig.root.visible = true;
+      this.playerRig.root.visible = true;
+    }
+  }
+
+  private handleServerRoomSnapshot(srv: AuthRoomSnapshot): void {
+    this.gamePack = srv.gamePack;
+    if (srv.connected && srv.phase === 'fighting') {
+      if (this.mode !== 'server_arena' || this.phase !== GamePhase.PLAYING) {
+        this.mode = 'server_arena';
+        this.phase = GamePhase.PLAYING;
+        this.roundNumber = 1;
+        this.playerRounds = 0;
+        this.enemyRounds = 0;
+        this.score = 0;
+        this.hitsLanded = 0;
+        this.hitsBlocked = 0;
+        this.unlockMessage = '';
+        this.roundBanner = '';
+        this.enemyRig.root.visible = false;
+        this.playerRig.root.visible = srv.selfTeam !== 'spectator';
+        this.sound.setAmbianceIntensity('combat');
+        this.sound.playGong(true);
+        this.triggerCallout(`${srv.mode.toUpperCase()} · ${GAME_PACKS[srv.gamePack]?.badge ?? 'FIGHT'}!`);
+      }
+      this.roundTimer = srv.roundTimer;
+    } else if (
+      this.mode === 'server_arena' &&
+      srv.phase === 'ended' &&
+      this.phase === GamePhase.PLAYING
+    ) {
+      const selfF = srv.fighters.find((f) => f.id === srv.selfId);
+      let won = false;
+      if (srv.mode === 'royale') {
+        won = !!selfF && !selfF.ko;
+      } else if (srv.selfTeam === 'red') {
+        won = srv.redScore >= srv.blueScore;
+      } else if (srv.selfTeam === 'blue') {
+        won = srv.blueScore >= srv.redScore;
+      }
+      this.finishMatch(won);
+      return;
+    }
+    this.pushHud();
+  }
+
+  private handleServerEvents(events: AuthCombatEvent[]): void {
+    if (this.mode !== 'server_arena') return;
+    const srv = this.authClient.getSnapshot();
+    for (const ev of events) {
+      this._scratchA.set(ev.x, 1.32, ev.z);
+      const popupKind: FloatingPopupEvent['kind'] =
+        ev.kind === 'ko'
+          ? 'finisher'
+          : ev.kind === 'parry'
+            ? 'parry'
+            : ev.kind === 'slip'
+              ? 'slip'
+              : ev.kind === 'block'
+                ? 'block'
+                : ev.kind === 'break'
+                  ? 'break'
+                  : 'hit';
+      this.spawnWorldPopup(this._scratchA, ev.text, popupKind);
+      if (ev.kind === 'parry') {
+        this.sound.playParry(0);
+        this.particles.spawnRing(this._scratchA, 0xfff0b3, 3.6);
+      } else if (ev.kind === 'break') {
+        this.sound.playGuardBreak();
+        this.particles.spawnBurst(this._scratchA, 0xff8f3a, 20, 4.8, 1.1);
+      } else if (ev.kind === 'block') {
+        this.sound.playBlock(false, 0);
+        this.particles.spawnBurst(this._scratchA, 0x5fb8ff, 10, 3.2, 0.8);
+      } else if (ev.kind === 'slip') {
+        this.sound.playDodge(0);
+      } else if (ev.kind === 'ko') {
+        this.sound.playKo();
+        this.particles.spawnRing(this._scratchA, 0xff5a3c, 4.8);
+      } else {
+        this.sound.playHit('right', 2, 0);
+        this.particles.spawnBurst(this._scratchA, 0xffbe55, 14, 4.0, 0.9);
+      }
+      if (ev.attackerId === srv.selfId && (ev.kind === 'hit' || ev.kind === 'break' || ev.kind === 'ko')) {
+        this.hitsLanded++;
+        this.score += ev.kind === 'ko' ? 500 : 120;
+      }
+      if (ev.targetId === srv.selfId && (ev.kind === 'block' || ev.kind === 'parry')) {
+        this.hitsBlocked++;
+      }
+      if (ev.targetId === srv.selfId && (ev.kind === 'hit' || ev.kind === 'break')) {
+        this.playerDamageFlash = 0.65;
+        this.playerRig.triggerHitFlash(1.0);
+      }
+    }
+  }
+
+  private updateServerArena(dt: number): void {
+    const input = this.inputHub.poll(dt, performance.now());
+    const srv = this.authClient.getSnapshot();
+    const pack = GAME_PACKS[srv.gamePack] ?? GAME_PACKS.hand_combat;
+    this.roundTimer = srv.roundTimer;
+
+    // Dispatch immediate action events (plus local audio feedback)
+    let triggeredAction: MoveType = MoveType.NONE;
+    for (const ev of input.actions) {
+      if (!ev.pressed || ev.action === MoveType.NONE) continue;
+      if (ev.action === MoveType.BLOCK || ev.action === MoveType.STRONG_GUARD) continue;
+      if (ev.action === MoveType.DODGE_LEFT || ev.action === MoveType.DODGE_RIGHT) {
+        this.sound.playDodge(ev.action === MoveType.DODGE_LEFT ? -0.35 : 0.35);
+      } else {
+        this.sound.playWhoosh(ev.action === MoveType.HEAVY_STRIKE ? 0.72 : 1.0, 0);
+      }
+      triggeredAction = ev.action;
+      this.authClient.sendInput({
+        moveX: input.moveX,
+        moveZ: input.moveZ,
+        action: ev.action,
+        pressed: true,
+        blocking: input.guardHeld,
+        strongGuard: input.strongGuardHeld,
+      });
+    }
+
+    // Periodic movement & guard stream at ~20Hz or on axis change
+    this.srvInputTimer -= dt;
+    const axisChanged =
+      Math.abs(input.moveX - this.prevSrvMoveX) > 0.08 ||
+      Math.abs(input.moveZ - this.prevSrvMoveZ) > 0.08 ||
+      input.guardHeld !== this.prevSrvGuard ||
+      input.strongGuardHeld !== this.prevSrvStrongGuard;
+    if (triggeredAction === MoveType.NONE && (this.srvInputTimer <= 0 || axisChanged)) {
+      this.srvInputTimer = 0.05;
+      this.prevSrvMoveX = input.moveX;
+      this.prevSrvMoveZ = input.moveZ;
+      this.prevSrvGuard = input.guardHeld;
+      this.prevSrvStrongGuard = input.strongGuardHeld;
+      this.authClient.sendInput({
+        moveX: input.moveX,
+        moveZ: input.moveZ,
+        action: MoveType.NONE,
+        pressed: false,
+        blocking: input.guardHeld,
+        strongGuard: input.strongGuardHeld,
+      });
+    }
+
+    this.enemyRig.root.visible = false;
+    const activeIds = new Set<string>();
+    const damp = 1 - Math.exp(-16 * dt);
+
+    let selfFighter = null;
+    let focusOpponent = null;
+    let bestOppD2 = Infinity;
+
+    for (const f of srv.fighters) {
+      if (f.id === srv.selfId) {
+        selfFighter = f;
+        continue;
+      }
+      activeIds.add(f.id);
+      let rig = this.remoteRigs.get(f.id);
+      let rPos = this.remotePositions.get(f.id);
+      if (!rig || !rPos) {
+        const st = STYLES[f.styleId] ?? STYLES[FighterStyleId.BOXING];
+        const teamGi =
+          f.team === 'red' ? 0xa82824 : f.team === 'blue' ? 0x2255a8 : st.gloveColor;
+        const teamTrim =
+          f.team === 'red' ? 0xff9e80 : f.team === 'blue' ? 0x80d8ff : st.trimColor;
+        rig = new FighterRig(
+          {
+            ...PLAYER_BASE_PALETTE,
+            gi: teamGi,
+            trim: teamTrim,
+            gloves: st.gloveColor,
+            accent: pack.accentHex || st.auraColor,
+          },
+          this.textures,
+          { name: `Remote_${f.name}`, scale: 1.0 },
+        );
+        rig.setGamePack(srv.gamePack);
+        this.add(rig.root);
+        rPos = new THREE.Vector3(f.x, 0, f.z);
+        rig.root.position.copy(rPos);
+        this.remoteRigs.set(f.id, rig);
+        this.remotePositions.set(f.id, rPos);
+      }
+
+      this._scratchA.set(f.x, 0, f.z);
+      rPos.lerp(this._scratchA, damp);
+      rig.root.position.copy(rPos);
+      rig.root.rotation.y = f.yaw;
+      rig.root.visible = !f.ko;
+      const anim: FighterAnimState = f.ko
+        ? 'ko'
+        : f.hitstun
+          ? 'hit'
+          : f.move !== MoveType.NONE
+            ? rig.mapMoveToAnim(f.move)
+            : f.strongGuard
+              ? 'strong_guard'
+              : f.blocking
+                ? 'block'
+                : 'idle';
+      rig.setMoveState(anim, f.moveProgress || 0, 0);
+      rig.setChiAura(f.chi / MAX_CHI);
+      rig.update(dt);
+
+      const dx = f.x - this.playerPos.x;
+      const dz = f.z - this.playerPos.z;
+      const d2 = dx * dx + dz * dz;
+      if (f.team !== srv.selfTeam && d2 < bestOppD2) {
+        bestOppD2 = d2;
+        focusOpponent = f;
+      }
+    }
+
+    for (const [id, rig] of this.remoteRigs.entries()) {
+      if (!activeIds.has(id)) {
+        this.remove(rig.root);
+        rig.dispose();
+        this.remoteRigs.delete(id);
+        this.remotePositions.delete(id);
+      }
+    }
+
+    if (selfFighter) {
+      this._scratchA.set(selfFighter.x, 0, selfFighter.z);
+      this.playerPos.lerp(this._scratchA, damp);
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.rotation.y = selfFighter.yaw;
+      this.playerRig.root.visible = !selfFighter.ko;
+      this.playerHp = selfFighter.hp;
+      this.playerChi = selfFighter.chi;
+      this.playerGuard = selfFighter.guard;
+      const selfAnim: FighterAnimState = selfFighter.ko
+        ? 'ko'
+        : selfFighter.hitstun
+          ? 'hit'
+          : selfFighter.move !== MoveType.NONE
+            ? this.playerRig.mapMoveToAnim(selfFighter.move)
+            : selfFighter.strongGuard
+              ? 'strong_guard'
+              : selfFighter.blocking
+                ? 'block'
+                : Math.hypot(input.moveX, input.moveZ) > 0.1
+                  ? 'walk'
+                  : 'idle';
+      this.playerRig.setMoveState(selfAnim, selfFighter.moveProgress || 0, Math.hypot(input.moveX, input.moveZ));
+      this.playerRig.setChiAura(selfFighter.chi / MAX_CHI);
+      this.playerRig.update(dt);
+    } else {
+      this.playerRig.root.visible = false;
+    }
+
+    if (focusOpponent) {
+      this.enemyHp = focusOpponent.hp;
+      this.enemyMaxHp = focusOpponent.maxHp;
+      this.enemyChi = focusOpponent.chi;
+      this.enemyGuard = focusOpponent.guard;
+      this.enemyPos.set(focusOpponent.x, 0, focusOpponent.z);
+    }
+
+    if (this.playerDamageFlash > 0) {
+      this.playerDamageFlash = Math.max(0, this.playerDamageFlash - dt * 2.4);
+    }
+
+    this.particles.update(dt, xb.core.camera.position);
+    this.updateCamera(dt);
+    this.hudThrottle += dt;
+    if (this.hudThrottle >= 0.05) {
+      this.hudThrottle = 0;
+      this.pushHud();
+    }
+  }
+
+  update() {
+    const nowMs = performance.now();
+    const rawDt = this.lastFrameMs > 0 ? (nowMs - this.lastFrameMs) / 1000 : 1 / 60;
+    this.lastFrameMs = nowMs;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+    this.simTime += dt;
+
+    // Always animate arena environment (drifting petals/embers, portals, banners)
+    this.arena?.update(this.simTime, dt);
+
+    // Hitstop freeze frame for crunchy fighting-game feel
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      this.updateCamera(dt);
+      return;
+    }
+
+    if (this.phase === GamePhase.TITLE) {
+      if (this.tutorialOpen && this.tutPreviewMove !== MoveType.NONE) {
+        this.tutPreviewTimer += dt;
+        const p = Math.min(1, this.tutPreviewTimer / Math.max(0.01, this.tutPreviewDuration));
+        this.playerRig.setMoveState(this.playerRig.mapMoveToAnim(this.tutPreviewMove), p, 0);
+        if (this.tutPreviewTimer >= this.tutPreviewDuration) {
+          this.tutPreviewMove = MoveType.NONE;
+        }
+      } else {
+        this.playerRig.setMoveState('idle', 0, 0);
+      }
+      this.enemyRig.setMoveState('idle', 0, 0);
+      this.playerRig.update(dt);
+      this.enemyRig.update(dt);
+      this.particles.update(dt, xb.core.camera.position);
+      this.updateCamera(dt);
+      return;
+    }
+
+    if (this.phase === GamePhase.REPLAY) {
+      this.updateReplayPlayback(dt);
+      return;
+    }
+
+    if (this.phase === GamePhase.PAUSED || this.phase === GamePhase.VICTORY || this.phase === GamePhase.DEFEAT) {
+      let worldDt = dt;
+      if (this.phase === GamePhase.VICTORY) {
+        this.victoryTime += dt;
+        // Dramatic slow-motion KO curve: 0.26x impact ease -> 0.58x celebratory glide
+        const slowScale = Math.min(0.58, 0.26 + this.victoryTime * 0.14);
+        worldDt = dt * slowScale;
+        this.enemyAnimProgress = Math.min(1, this.enemyAnimProgress + worldDt * 2.1);
+        this.enemyRig.setMoveState('ko', this.enemyAnimProgress, 0);
+        this.playerRig.setMoveState('victory', 0, 0);
+        this.playerRig.setChiAura(1.0);
+
+        this.fireworkTimer -= dt;
+        if (this.fireworkTimer <= 0) {
+          this.launchVictoryFirework(false);
+          this.fireworkTimer = 0.78 + Math.random() * 0.36;
+        }
+      } else if (this.phase === GamePhase.DEFEAT) {
+        this.playerKoProgress = Math.min(1, this.playerKoProgress + dt * 2.2);
+        this.playerRig.setMoveState('ko', this.playerKoProgress, 0);
+      }
+      this.playerRig.update(worldDt);
+      this.enemyRig.update(worldDt);
+      this.particles.update(this.phase === GamePhase.VICTORY ? dt * 0.78 : worldDt, xb.core.camera.position);
+      this.updateCamera(dt);
+      return;
+    }
+
+    // Exploration mode: walk freely and step through portal arches to travel between arenas!
+    if (this.phase === GamePhase.EXPLORE) {
+      this.updatePlayerExploration(dt);
+      this.enemyRig.setMoveState('idle', 0, 0);
+      this.playerRig.update(dt);
+      this.enemyRig.update(dt);
+      this.particles.update(dt, xb.core.camera.position);
+      this.updateCamera(dt);
+      return;
+    }
+
+    // Authoritative Multi-Room Arena mode (1v1, 4v4 up to 8 fighters, Battle Royale, Spectators)
+    if (this.mode === 'server_arena') {
+      this.updateServerArena(dt);
+      return;
+    }
+
+    // Round Transition (Best-of-3 slow-mo KO banner -> reset -> next round)
+    if (this.phase === GamePhase.ROUND_TRANSITION) {
+      this.roundTransitionTimer -= dt;
+      if (this.pendingRoundWinner === 'p1') {
+        this.enemyAnimProgress = Math.min(1, this.enemyAnimProgress + dt * 1.1);
+        this.p1AnimState = 'idle';
+        this.p1AnimP = 0;
+        this.p2AnimState = 'ko';
+        this.p2AnimP = this.enemyAnimProgress;
+        this.enemyRig.setMoveState('ko', this.enemyAnimProgress, 0);
+        this.playerRig.setMoveState('idle', 0, 0);
+      } else {
+        this.playerKoProgress = Math.min(1, this.playerKoProgress + dt * 1.1);
+        this.p1AnimState = 'ko';
+        this.p1AnimP = this.playerKoProgress;
+        this.p2AnimState = 'idle';
+        this.p2AnimP = 0;
+        this.playerRig.setMoveState('ko', this.playerKoProgress, 0);
+        this.enemyRig.setMoveState('idle', 0, 0);
+      }
+      this.playerRig.update(dt * 0.55);
+      this.enemyRig.update(dt * 0.55);
+      this.particles.update(dt * 0.65, xb.core.camera.position);
+      this.updateCamera(dt);
+      this.captureReplayFrame(dt);
+      if (this.roundTransitionTimer <= 0) {
+        this.roundNumber++;
+        this.roundBanner = '';
+        this.pendingRoundWinner = null;
+        this.phase = GamePhase.PLAYING;
+        this.resetRoundState();
+        this.sound.playGong(true);
+        const isFinal =
+          this.playerRounds === ROUNDS_TO_WIN - 1 &&
+          this.enemyRounds === ROUNDS_TO_WIN - 1;
+        const rCallout = isFinal ? 'FINAL ROUND · FIGHT!' : `ROUND ${this.roundNumber} · FIGHT!`;
+        this.triggerCallout(rCallout);
+        this.replayRecorder.pushEvent({
+          kind: 'gong',
+          x: 0,
+          y: 1.3,
+          z: 0,
+          text: `ROUND ${this.roundNumber}`,
+          callout: rCallout,
+        });
+        this.captureReplayFrame(0.01, true);
+      }
+      this.pushHud();
+      return;
+    }
+
+    // Boss Phase 2 Cutscene (cinematic pause + crimson shockwave + zoom)
+    if (this.bossCutsceneTimer > 0) {
+      this.bossCutsceneTimer = Math.max(0, this.bossCutsceneTimer - dt);
+      this.enemyRig.setMoveState('special', 0.5, 0);
+      this.enemyRig.setChiAura(1.0);
+      this.playerRig.setMoveState('idle', 0, 0);
+      this.playerRig.update(dt * 0.4);
+      this.enemyRig.update(dt * 0.6);
+      this.particles.update(dt, xb.core.camera.position);
+      this.updateCamera(dt);
+      this.pushHud();
+      return;
+    }
+
+    // ACTIVE COMBAT / TRAINING / DAILY TRIAL SIMULATION
+    if (this.phase === GamePhase.PLAYING) {
+      if (this.mode === 'daily') {
+        if (this.dailyMistakeTimer > 0) {
+          this.dailyMistakeTimer = Math.max(0, this.dailyMistakeTimer - dt);
+        }
+        this.dailyTimeLeft = Math.max(0, this.dailyTimeLeft - dt);
+        this.roundTimer = this.dailyTimeLeft;
+        if (this.dailyTimeLeft <= 0) {
+          this.triggerCallout('TIME UP!');
+          this.finishMatch(false);
+          return;
+        }
+      } else {
+        this.roundTimer = Math.max(0, this.roundTimer - dt);
+        if (this.roundTimer <= 0) {
+          this.finishRound(this.playerHp >= this.enemyHp ? 'p1' : 'p2');
+          return;
+        }
+      }
+    }
+
+    // Decay combat timers (parry, dodge, counter vuln, combo)
+    if (this.p1ParryTimer > 0) this.p1ParryTimer = Math.max(0, this.p1ParryTimer - dt);
+    if (this.p2ParryTimer > 0) this.p2ParryTimer = Math.max(0, this.p2ParryTimer - dt);
+    if (this.p1ParryAnimTimer > 0) this.p1ParryAnimTimer = Math.max(0, this.p1ParryAnimTimer - dt);
+    if (this.p2ParryAnimTimer > 0) this.p2ParryAnimTimer = Math.max(0, this.p2ParryAnimTimer - dt);
+    if (this.p1DodgeTimer > 0) this.p1DodgeTimer = Math.max(0, this.p1DodgeTimer - dt);
+    if (this.p2DodgeTimer > 0) this.p2DodgeTimer = Math.max(0, this.p2DodgeTimer - dt);
+    if (this.p1CounterVulnTimer > 0) this.p1CounterVulnTimer = Math.max(0, this.p1CounterVulnTimer - dt);
+    if (this.enemyCounterVulnTimer > 0) this.enemyCounterVulnTimer = Math.max(0, this.enemyCounterVulnTimer - dt);
+    if (this.playerDamageFlash > 0) this.playerDamageFlash = Math.max(0, this.playerDamageFlash - dt * 2.4);
+    if (!this.playerHeldBlock && !this.playerHeldStrongGuard && this.playerGuard > 0) {
+      this.playerGuard = Math.max(0, this.playerGuard - dt * 16);
+    }
+    if (!this.enemyHeldBlock && !this.enemyHeldStrongGuard && this.enemyGuard > 0) {
+      this.enemyGuard = Math.max(0, this.enemyGuard - dt * 16);
+    }
+
+    // Periodic P2P state sync (Host -> Guest) & pose heartbeat
+    if (this.mode === 'online' && this.net.isConnected) {
+      this.netSyncTimer -= dt;
+      if (this.netSyncTimer <= 0) {
+        this.netSyncTimer = 0.08;
+        if (this.net.role === 'host') {
+          this.net.send({
+            type: 'state_sync',
+            p1Hp: this.playerHp,
+            p2Hp: this.enemyHp,
+            p1Chi: this.playerChi,
+            p2Chi: this.enemyChi,
+            p1Guard: this.playerGuard,
+            p2Guard: this.enemyGuard,
+            p1Rounds: this.playerRounds,
+            p2Rounds: this.enemyRounds,
+            roundNumber: this.roundNumber,
+            roundTimer: this.roundTimer,
+            p1Pos: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
+            p2Pos: [this.enemyPos.x, this.enemyPos.y, this.enemyPos.z],
+            p1Combo: this.comboCount,
+            p2Combo: this.enemyComboCount,
+            p1Finisher: this.p1FinisherReady,
+            p2Finisher: this.enemyFinisherReady,
+            banner: this.roundBanner,
+          });
+        } else {
+          this.net.send({
+            type: 'pose',
+            position: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
+            rotation: this.playerRig.root.rotation.y,
+            blocking: this.playerHeldBlock,
+            strongGuard: this.playerHeldStrongGuard,
+          });
+        }
+      }
+    }
+
+    if (this.p1FinisherWindowTimer > 0) {
+      this.p1FinisherWindowTimer = Math.max(0, this.p1FinisherWindowTimer - dt);
+      if (this.p1FinisherWindowTimer <= 0 && this.p1FinisherReady) {
+        this.p1FinisherReady = false;
+        this.p1ChainStage = 0;
+      }
+    }
+    if (this.comboTimer > 0) {
+      this.comboTimer -= dt;
+      if (this.comboTimer <= 0) {
+        if (this.comboCount >= 3) this.sound.playComboBreak();
+        this.comboCount = 0;
+        this.p1ChainStage = 0;
+        this.p1FinisherReady = false;
+        this.p1FinisherWindowTimer = 0;
+      }
+    }
+    if (this.enemyComboTimer > 0) {
+      this.enemyComboTimer -= dt;
+      if (this.enemyComboTimer <= 0) {
+        this.enemyComboCount = 0;
+        this.enemyLastPunches = [];
+        this.enemyFinisherReady = false;
+      }
+    }
+
+    if (this.bufferedTimer > 0) {
+      this.bufferedTimer -= dt;
+      if (this.bufferedTimer <= 0) this.bufferedMove = MoveType.NONE;
+    }
+
+    // Poll Universal InputHub (aggregates Webcam, Keyboard/Touch, Phone Gyro, XR Controllers, Hardware Bridge)
+    this.keyTouchProvider?.setAllowArrows(this.mode !== 'versus');
+    const inputState = this.inputHub.poll(dt, nowMs);
+
+    if (inputState.guardHeld && !this.playerHeldBlock) {
+      this.sound.playGuardRaise(false);
+      this.p1ParryTimer = PARRY_WINDOW_SEC;
+      if (this.mode === 'online' && this.net.isConnected) {
+        this.net.sendAction(MoveType.BLOCK, this.playerPos, this.playerRig.root.rotation.y, true);
+      }
+      this.advanceDailyTrialStep(MoveType.BLOCK);
+      this.recordCustomAbilityInput(MoveType.BLOCK);
+      this.markTraining('block');
+    } else if (!inputState.guardHeld && this.playerHeldBlock) {
+      if (this.mode === 'online' && this.net.isConnected) {
+        this.net.sendAction(MoveType.BLOCK, this.playerPos, this.playerRig.root.rotation.y, false);
+      }
+    }
+    this.playerHeldBlock = inputState.guardHeld;
+
+    if (inputState.strongGuardHeld && !this.playerHeldStrongGuard) {
+      this.sound.playGuardRaise(true);
+      this.p1ParryTimer = PARRY_WINDOW_SEC;
+      if (this.mode === 'online' && this.net.isConnected) {
+        this.net.sendAction(MoveType.STRONG_GUARD, this.playerPos, this.playerRig.root.rotation.y, true);
+      }
+      this.advanceDailyTrialStep(MoveType.STRONG_GUARD);
+      this.recordCustomAbilityInput(MoveType.STRONG_GUARD);
+      this.markTraining('strongGuard');
+    } else if (!inputState.strongGuardHeld && this.playerHeldStrongGuard) {
+      if (this.mode === 'online' && this.net.isConnected) {
+        this.net.sendAction(MoveType.STRONG_GUARD, this.playerPos, this.playerRig.root.rotation.y, false);
+      }
+    }
+    this.playerHeldStrongGuard = inputState.strongGuardHeld;
+
+    if (this.customSeqTimeoutTimer > 0) {
+      this.customSeqTimeoutTimer -= dt;
+      if (this.customSeqTimeoutTimer <= 0) {
+        this.customSeqHistory = [];
+        this.customProgressSnap = null;
+      }
+    }
+
+    for (const ev of inputState.actions) {
+      if (!ev.pressed) continue;
+      if (ev.action === MoveType.BLOCK || ev.action === MoveType.STRONG_GUARD) continue;
+      this.sound.unlock();
+      this.queuePlayerAttack(ev.action);
+    }
+
+    const moveForward = inputState.moveZ;
+    const moveStrafe = inputState.moveX;
+
+    const toEnemy = this._scratchA.subVectors(this.enemyPos, this.playerPos).setY(0);
+    const dist = Math.max(0.001, toEnemy.length());
+    toEnemy.divideScalar(dist);
+    const rightVec = this._scratchB.set(-toEnemy.z, 0, toEnemy.x);
+
+    const playerMoveSpeed = this.playerMove !== MoveType.NONE || this.playerHeldBlock || this.playerHeldStrongGuard ? 0.6 : 2.9;
+    this.playerPos.addScaledVector(toEnemy, moveForward * playerMoveSpeed * dt);
+    this.playerPos.addScaledVector(rightVec, moveStrafe * playerMoveSpeed * 0.85 * dt);
+
+    // Keep inside fighting ring
+    const ringMax = ARENAS[this.arenaId].ringRadius - 0.55;
+    if (this.playerPos.length() > ringMax) {
+      this.playerPos.setLength(ringMax);
+    }
+
+    // Update player attack/hitstun/parry/dodge animation
+    this.p1MoveSpd = 0;
+    if (this.p1ParryAnimTimer > 0) {
+      this.p1AnimState = 'parry';
+      this.p1AnimP = 1 - this.p1ParryAnimTimer / 0.34;
+    } else if (this.playerHitstunTimer > 0) {
+      this.playerHitstunTimer = Math.max(0, this.playerHitstunTimer - dt);
+      this.p1AnimState = 'hit';
+      this.p1AnimP = 1 - this.playerHitstunTimer / 0.25;
+    } else if (this.p1DodgeTimer > 0 && this.playerMove === MoveType.NONE) {
+      this.p1AnimState = this.p1DodgeSide === 'left' ? 'dodge_left' : 'dodge_right';
+      this.p1AnimP = 1 - this.p1DodgeTimer / DODGE_DURATION_SEC;
+    } else if (this.playerMove !== MoveType.NONE) {
+      this.playerMoveTimer += dt;
+      const p = Math.min(1, this.playerMoveTimer / Math.max(0.01, this.playerMoveDuration));
+      const isDodge =
+        this.playerMove === MoveType.DODGE_LEFT || this.playerMove === MoveType.DODGE_RIGHT;
+      if (!isDodge && !this.playerMoveHitDone && p >= 0.36) {
+        this.playerMoveHitDone = true;
+        this.resolvePlayerHit();
+      }
+      this.p1AnimState = this.p1MoveIsFinisher
+        ? this.p1MoveBranch === 'tempest'
+          ? 'finisher_tempest'
+          : this.p1MoveBranch === 'seismic'
+            ? 'finisher_seismic'
+            : this.p1MoveBranch === 'solar'
+              ? 'finisher_solar'
+              : 'finisher'
+        : this.playerRig.mapMoveToAnim(this.playerMove);
+      this.p1AnimP = p;
+      if (this.playerMoveTimer >= this.playerMoveDuration) {
+        this.playerMove = MoveType.NONE;
+        this.p1MoveIsFinisher = false;
+        this.p1MoveBranch = 'none';
+        if (this.bufferedMove !== MoveType.NONE) {
+          const next = this.bufferedMove;
+          this.bufferedMove = MoveType.NONE;
+          this.executePlayerMove(next);
+        }
+      }
+    } else if (this.playerHeldStrongGuard) {
+      this.p1AnimState = 'strong_guard';
+      this.p1AnimP = 1;
+    } else if (this.playerHeldBlock) {
+      this.p1AnimState = 'block';
+      this.p1AnimP = 1;
+    } else {
+      const mag = Math.hypot(moveForward, moveStrafe);
+      this.p1AnimState = mag > 0.1 ? 'walk' : 'idle';
+      this.p1AnimP = 0;
+      this.p1MoveSpd = mag;
+    }
+    this.playerRig.setMoveState(this.p1AnimState, this.p1AnimP, this.p1MoveSpd);
+
+    // Update Opponent (Local 2P Keyboard Versus, Online P2P, OR Adaptive Combat AI)
+    this.p2MoveSpd = 0;
+    if (this.mode === 'versus' || this.mode === 'online') {
+      this.enemyTelegraphKind = 'none';
+      let p2Forward = 0;
+      let p2Strafe = 0;
+      if (this.mode === 'versus') {
+        if (this.heldKeys.has('ArrowUp')) p2Forward += 1;
+        if (this.heldKeys.has('ArrowDown')) p2Forward -= 1;
+        if (this.heldKeys.has('ArrowLeft')) p2Strafe += 1;
+        if (this.heldKeys.has('ArrowRight')) p2Strafe -= 1;
+        const p2Speed = this.enemyMove !== MoveType.NONE || this.enemyHeldBlock || this.enemyHeldStrongGuard ? 0.6 : 2.9;
+        this.enemyPos.addScaledVector(toEnemy, -p2Forward * p2Speed * dt);
+        this.enemyPos.addScaledVector(rightVec, -p2Strafe * p2Speed * 0.85 * dt);
+        if (this.enemyPos.length() > ringMax) this.enemyPos.setLength(ringMax);
+      }
+
+      if (this.p2ParryAnimTimer > 0) {
+        this.p2AnimState = 'parry';
+        this.p2AnimP = 1 - this.p2ParryAnimTimer / 0.32;
+      } else if (this.enemyHitstunTimer > 0) {
+        this.enemyHitstunTimer = Math.max(0, this.enemyHitstunTimer - dt);
+        this.p2AnimState = this.enemyAnimState === 'guard_break' ? 'guard_break' : 'hit';
+        this.p2AnimP = 1 - Math.min(1, this.enemyHitstunTimer / 0.35);
+      } else if (this.p2DodgeTimer > 0 && this.enemyMove === MoveType.NONE) {
+        this.p2AnimState = this.p2DodgeSide === 'left' ? 'dodge_left' : 'dodge_right';
+        this.p2AnimP = 1 - this.p2DodgeTimer / DODGE_DURATION_SEC;
+      } else if (this.enemyMove !== MoveType.NONE) {
+        this.enemyMoveTimer += dt;
+        const p = Math.min(1, this.enemyMoveTimer / Math.max(0.01, this.enemyMoveDuration));
+        const isDodge =
+          this.enemyMove === MoveType.DODGE_LEFT || this.enemyMove === MoveType.DODGE_RIGHT;
+        if (!isDodge && !this.enemyMoveHitDone && p >= 0.36) {
+          this.enemyMoveHitDone = true;
+          this.resolveEnemyAttack(this.enemyMove, this.enemyMoveIsFinisher);
+        }
+        this.p2AnimState = this.enemyMoveIsFinisher
+          ? 'finisher'
+          : this.enemyRig.mapMoveToAnim(this.enemyMove);
+        this.p2AnimP = p;
+        if (this.enemyMoveTimer >= this.enemyMoveDuration) {
+          this.enemyMove = MoveType.NONE;
+          this.enemyMoveIsFinisher = false;
+        }
+      } else if (this.enemyHeldStrongGuard) {
+        this.p2AnimState = 'strong_guard';
+        this.p2AnimP = 1;
+      } else if (this.enemyHeldBlock) {
+        this.p2AnimState = 'block';
+        this.p2AnimP = 1;
+      } else {
+        const mag = Math.hypot(p2Forward, p2Strafe);
+        this.p2AnimState = mag > 0.1 ? 'walk' : 'idle';
+        this.p2AnimP = 0;
+        this.p2MoveSpd = mag;
+      }
+      this.enemyRig.setMoveState(this.p2AnimState, this.p2AnimP, this.p2MoveSpd);
+      this.enemyRig.setChiAura(this.enemyChi / MAX_CHI);
+    } else {
+      const diffCfg = DIFFICULTIES[this.difficulty];
+      const decision = this.ai.update(
+        dt,
+        this.playerPos.distanceTo(this.enemyPos),
+        this.enemyHp / this.enemyMaxHp,
+        this.playerHeldBlock || this.playerHeldStrongGuard,
+        this.phase === GamePhase.TRAINING || this.mode === 'daily',
+        diffCfg.aiSpeedMult,
+        diffCfg.aiAggression,
+      );
+
+      if (decision.bossPhase2Triggered) {
+        this.bossCutsceneTimer = 2.0;
+        this.camZoomBoost = 10.5;
+        this.sound.setAmbianceIntensity('boss');
+        this.sound.playBossSurge();
+        this.triggerCallout('PHASE 2 · OBSIDIAN RAGE!');
+        this.particles.spawnRing(this._scratchA.copy(this.enemyPos).setY(1.2), 0xff4a2a, 6.2);
+        this.particles.spawnBurst(this._scratchA, 0xff6a2a, 34, 6.0, 1.4);
+        this.replayRecorder.pushEvent({
+          kind: 'boss_surge',
+          x: this.enemyPos.x,
+          y: 1.2,
+          z: this.enemyPos.z,
+          text: 'OBSIDIAN RAGE!',
+          color: 0xff4a2a,
+          callout: 'PHASE 2 · OBSIDIAN RAGE!',
+        });
+      }
+
+      if (decision.state === AIState.TELEGRAPH) {
+        this.enemyTelegraphKind =
+          decision.move === MoveType.HEAVY_STRIKE ? 'heavy' : 'normal';
+        this.enemyRig.setTelegraphColor(
+          decision.move === MoveType.HEAVY_STRIKE ? 0xff3b2f : 0xffbe55,
+        );
+      } else if (decision.state === AIState.SPECIAL) {
+        this.enemyTelegraphKind = 'special';
+        this.enemyRig.setTelegraphColor(0xfff0b3);
+      } else {
+        this.enemyTelegraphKind = 'none';
+      }
+
+      if (decision.triggerTelegraphAudio) {
+        this.sound.playTelegraph();
+      }
+      if (decision.executeAttack) {
+        this.sound.playWhoosh(0.82);
+        this.resolveEnemyAttack(decision.executeAttack, false);
+      }
+
+      // AI footwork
+      const enemySpeed = this.enemyHitstunTimer > 0 ? 0 : 2.15;
+      this.enemyPos.addScaledVector(toEnemy, -decision.desiredAdvance * enemySpeed * dt);
+      if (this.enemyPos.length() > ringMax) {
+        this.enemyPos.setLength(ringMax);
+      }
+
+      // Opponent animation state
+      if (this.enemyHitstunTimer > 0) {
+        this.enemyHitstunTimer = Math.max(0, this.enemyHitstunTimer - dt);
+        this.p2AnimState = this.enemyAnimState === 'guard_break' ? 'guard_break' : 'hit';
+        this.p2AnimP = 1 - Math.min(1, this.enemyHitstunTimer / 0.35);
+      } else {
+        const p = decision.stateElapsed / decision.stateDuration;
+        let anim: typeof this.enemyAnimState = 'idle';
+        if (decision.state === AIState.APPROACH) anim = 'walk';
+        else if (decision.state === AIState.TELEGRAPH) anim = 'telegraph';
+        else if (decision.state === AIState.DEFEND) anim = decision.move === MoveType.STRONG_GUARD ? 'strong_guard' : 'block';
+        else if (decision.state === AIState.SPECIAL) anim = 'special';
+        else if (decision.state === AIState.ATTACK) {
+          anim = this.enemyRig.mapMoveToAnim(decision.move);
+        }
+        this.p2AnimState = anim;
+        this.p2AnimP = p;
+        this.p2MoveSpd = decision.state === AIState.APPROACH ? 1 : 0;
+      }
+      this.enemyRig.setMoveState(this.p2AnimState, this.p2AnimP, this.p2MoveSpd);
+
+      this.lastEnemyAiState = decision.state;
+      this.enemyRig.setChiAura(this.ai.getPhase() === 2 ? 1.0 : 0.0);
+    }
+
+    // Maintain crisp sparring separation
+    const sep = this.playerPos.distanceTo(this.enemyPos);
+    if (sep < RING_FIGHT_DISTANCE_MIN) {
+      const push = (RING_FIGHT_DISTANCE_MIN - sep) * 0.5;
+      this.playerPos.addScaledVector(toEnemy, -push);
+      this.enemyPos.addScaledVector(toEnemy, push);
+    } else if (sep > RING_FIGHT_DISTANCE_MAX && this.phase === GamePhase.PLAYING) {
+      this.enemyPos.addScaledVector(toEnemy, -dt * 1.4);
+    }
+
+    // Sync transforms facing each other
+    this.playerRig.root.position.copy(this.playerPos);
+    this.enemyRig.root.position.copy(this.enemyPos);
+    this.playerRig.root.lookAt(this.enemyPos.x, 0, this.enemyPos.z);
+    this.enemyRig.root.lookAt(this.playerPos.x, 0, this.playerPos.z);
+
+    this.playerRig.setChiAura(this.playerChi / MAX_CHI);
+
+    this.playerRig.getHeadWorldPosition(this._headTargetA);
+    this.enemyRig.getHeadWorldPosition(this._headTargetB);
+    this.playerRig.setLookTarget(this._headTargetB);
+    this.enemyRig.setLookTarget(this._headTargetA);
+
+    this.playerRig.update(dt);
+    this.enemyRig.update(dt);
+    this.packVfx.update(dt, this.playerPos, this.enemyPos, this.particles);
+    this.particles.update(dt, xb.core.camera.position);
+    this.updateCamera(dt);
+    this.captureReplayFrame(dt);
+
+    // Throttle DOM HUD updates to ~20Hz so WebGL stays buttery smooth
+    this.hudThrottle += dt;
+    if (this.hudThrottle >= 0.05) {
+      this.hudThrottle = 0;
+      this.pushHud();
+    }
+  }
+
+  private captureReplayFrame(dt: number, force = false): void {
+    if (!this.replayRecorder.isActive()) return;
+    this.replayRecorder.recordStep(
+      dt,
+      {
+        round: this.roundNumber,
+        roundTimer: this.roundTimer,
+        banner: this.roundBanner,
+        combo: this.comboCount,
+        enemyCombo: this.enemyComboCount,
+        camZoom: this.camZoomBoost,
+        shake: this.shakeIntensity,
+        bossPhase2: this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2,
+        p1: {
+          x: this.playerPos.x,
+          z: this.playerPos.z,
+          yaw: this.playerRig.root.rotation.y,
+          hp: this.playerHp,
+          maxHp: PLAYER_MAX_HP,
+          chi: this.playerChi,
+          guard: this.playerGuard,
+          anim: this.p1AnimState,
+          animP: this.p1AnimP,
+          speed: this.p1MoveSpd,
+          rounds: this.playerRounds,
+          hitFlash: this.p1HitFlashed,
+        },
+        p2: {
+          x: this.enemyPos.x,
+          z: this.enemyPos.z,
+          yaw: this.enemyRig.root.rotation.y,
+          hp: this.enemyHp,
+          maxHp: this.enemyMaxHp,
+          chi: this.enemyChi,
+          guard: this.enemyGuard,
+          anim: this.p2AnimState,
+          animP: this.p2AnimP,
+          speed: this.p2MoveSpd,
+          rounds: this.enemyRounds,
+          hitFlash: this.p2HitFlashed,
+        },
+      },
+      force,
+    );
+    this.p1HitFlashed = false;
+    this.p2HitFlashed = false;
+  }
+
+  private async handleToggleReplayStar(id: string): Promise<void> {
+    if (this.lastRecordedReplay?.id === id && !this.replayStore.getById(id)) {
+      this.lastRecordedReplay.starred = true;
+      await this.replayStore.save(this.lastRecordedReplay);
+      this.lastReplaySaved = true;
+    } else {
+      await this.replayStore.toggleStar(id);
+    }
+    this.pushHud();
+  }
+
+  private startReplayPlayback(id: string): void {
+    const replay =
+      this.lastRecordedReplay?.id === id
+        ? this.lastRecordedReplay
+        : this.replayStore.getById(id);
+    if (!replay || replay.keyframes.length === 0) return;
+
+    this.replayReturnPhase =
+      this.phase === GamePhase.VICTORY || this.phase === GamePhase.DEFEAT
+        ? this.phase
+        : GamePhase.TITLE;
+    this.replayReturnArenaId = this.arenaId;
+    this.activeReplay = replay;
+    this.replayTime = 0;
+    this.replayPlaying = true;
+    this.replaySpeed = 1;
+    this.replayCameraAngle = 'director';
+    this.replayLastFrameIdx = -1;
+    this.replayDirectorTimer = 0;
+    this.replayDirectorMode = 'neutral';
+    this.replayDirectorShot = 'Sideline';
+
+    // Build timeline highlight markers (round transitions, parries, specials, finishers, KOs)
+    const markers: ReplayMarkerPoint[] = [];
+    let lastRound = 0;
+    for (const kf of replay.keyframes) {
+      if (kf.round !== lastRound) {
+        lastRound = kf.round;
+        markers.push({
+          timeSec: kf.t,
+          kind: 'round',
+          label: `R${kf.round}`,
+        });
+      }
+      if (kf.events) {
+        for (const ev of kf.events) {
+          if (
+            ev.kind === 'parry' ||
+            ev.kind === 'special' ||
+            ev.kind === 'finisher' ||
+            ev.kind === 'ko'
+          ) {
+            markers.push({
+              timeSec: kf.t,
+              kind: ev.kind,
+              label:
+                ev.kind === 'parry'
+                  ? 'Parry'
+                  : ev.kind === 'special'
+                    ? 'Special'
+                    : ev.kind === 'finisher'
+                      ? 'Finisher'
+                      : 'K.O.',
+            });
+          }
+        }
+      }
+    }
+    this.replayMarkers = markers;
+
+    // Load replay arena & player visual palette cleanly
+    if (this.arenaId !== replay.arenaId) {
+      this.loadArena(replay.arenaId);
+    }
+    const style = STYLES[replay.styleId] ?? STYLES[this.styleId];
+    this.playerRig.setCustomPalette(
+      replay.playerGi,
+      replay.playerWrap,
+      style.gloveColor,
+      style.auraColor,
+    );
+    this.playerRig.setGamePack(replay.gamePack);
+    this.enemyRig.setGamePack(replay.gamePack);
+    this.enemyRig.root.visible = true;
+    this.playerRig.root.visible = true;
+
+    this.phase = GamePhase.REPLAY;
+    this.sound.setAmbianceIntensity('combat');
+    this.applyReplaySample(0, true);
+    this.pushHud();
+  }
+
+  private seekReplay(timeSec: number): void {
+    if (!this.activeReplay || this.phase !== GamePhase.REPLAY) return;
+    this.replayTime = Math.max(0, Math.min(this.activeReplay.durationSec, timeSec));
+    const sampled = sampleReplayAt(this.activeReplay, this.replayTime);
+    this.replayLastFrameIdx = sampled.index;
+    this.applyReplaySample(this.replayTime, true);
+    this.pushHud();
+  }
+
+  private exitReplayPlayback(): void {
+    if (this.phase !== GamePhase.REPLAY) return;
+    this.activeReplay = null;
+    this.replayMarkers = [];
+    this.sound.setAmbianceIntensity('calm');
+    if (this.arenaId !== this.replayReturnArenaId) {
+      this.loadArena(this.replayReturnArenaId);
+    }
+    this.applyPlayerCustomization();
+    this.playerRig.setGamePack(this.gamePack);
+    this.enemyRig.setGamePack(this.gamePack);
+    this.resetPositions();
+    this.phase = this.replayReturnPhase;
+    this.pushHud();
+  }
+
+  private triggerReplayEvent(ev: ReplayEvent): void {
+    this._scratchA.set(ev.x, ev.y, ev.z);
+    if (ev.kind === 'gong') {
+      this.sound.playGong(true);
+      if (ev.callout) this.triggerCallout(ev.callout);
+      return;
+    }
+    if (ev.kind === 'boss_surge') {
+      this.sound.setAmbianceIntensity('boss');
+      this.sound.playBossSurge();
+      this.particles.spawnRing(this._scratchA, ev.color ?? 0xff4a2a, 6.2);
+      this.particles.spawnBurst(this._scratchA, 0xff6a2a, 28, 5.8, 1.3);
+      if (ev.callout) this.triggerCallout(ev.callout);
+      return;
+    }
+    if (ev.kind === 'special') {
+      this.sound.playSpecial();
+      this.particles.spawnRing(this._scratchA, ev.color ?? 0xf7dc9b, 5.4);
+      if (ev.callout) this.triggerCallout(ev.callout);
+      return;
+    }
+    if (ev.kind === 'ko') {
+      this.sound.playKo();
+      this.particles.spawnRing(this._scratchA, 0xffd166, 5.0);
+      this.particles.spawnBurst(this._scratchA, 0xff6e4a, 24, 5.2, 1.2);
+      this.spawnWorldPopup(this._scratchA, ev.text, 'finisher', ev.sub);
+      if (ev.callout) this.triggerCallout(ev.callout);
+      return;
+    }
+
+    this.spawnWorldPopup(this._scratchA, ev.text, ev.kind, ev.sub);
+    if (ev.callout) this.triggerCallout(ev.callout);
+
+    if (ev.kind === 'parry') {
+      this.sound.playParry(ev.pan ?? 0);
+      this.particles.spawnBurst(this._scratchA, 0xfff0b3, 20, 4.6, 1.0);
+      this.particles.spawnRing(this._scratchA, 0xfff0b3, 3.6);
+      if (this.replayCameraAngle === 'director') {
+        this.replayDirectorMode = 'shoulder';
+        this.replayDirectorShot = 'Parry Angle';
+        this.replayDirectorTimer = 1.6;
+      }
+    } else if (ev.kind === 'slip') {
+      this.sound.playDodge(ev.pan ?? 0);
+    } else if (ev.kind === 'block') {
+      this.sound.playBlock(false, ev.pan ?? 0);
+      this.particles.spawnBurst(this._scratchA, ev.color ?? 0x70d0ff, 10, 3.2, 0.8);
+    } else if (ev.kind === 'break') {
+      this.sound.playGuardBreak();
+      this.particles.spawnBurst(this._scratchA, 0xff8f3a, 22, 5.0, 1.15);
+      this.particles.spawnRing(this._scratchA, 0xff8f3a, 4.0);
+    } else if (ev.kind === 'finisher') {
+      this.sound.playFinisher(0);
+      this.particles.spawnBurst(this._scratchA, ev.color ?? 0xffd166, 26, 5.5, 1.3);
+      this.particles.spawnRing(this._scratchA, 0xffd166, 4.8);
+      if (this.replayCameraAngle === 'director') {
+        this.replayDirectorMode = 'push_p1';
+        this.replayDirectorShot = 'Hero Low-Angle';
+        this.replayDirectorTimer = 1.8;
+      }
+    } else {
+      this.sound.playHit(ev.kind === 'crit' ? 'heavy' : 'right', 2, ev.pan ?? 0);
+      this.particles.spawnBurst(this._scratchA, ev.color ?? 0xffbe55, 14, 4.0, 0.9);
+    }
+  }
+
+  private applyReplaySample(timeSec: number, suppressEvents: boolean): void {
+    if (!this.activeReplay) return;
+    const { frame, index } = sampleReplayAt(this.activeReplay, timeSec);
+
+    if (!suppressEvents && index > this.replayLastFrameIdx) {
+      const start = Math.max(0, this.replayLastFrameIdx + 1);
+      for (let i = start; i <= index; i++) {
+        const kf = this.activeReplay.keyframes[i];
+        if (kf?.events) {
+          for (const ev of kf.events) {
+            this.triggerReplayEvent(ev);
+          }
+        }
+      }
+    }
+    this.replayLastFrameIdx = index;
+
+    this.playerPos.set(frame.p1.x, 0, frame.p1.z);
+    this.enemyPos.set(frame.p2.x, 0, frame.p2.z);
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.rotation.y = frame.p1.yaw;
+    this.enemyRig.root.position.copy(this.enemyPos);
+    this.enemyRig.root.rotation.y = frame.p2.yaw;
+
+    this.playerRig.setMoveState(frame.p1.anim, frame.p1.animP, frame.p1.speed);
+    this.playerRig.setChiAura(frame.p1.chi / MAX_CHI);
+    if (frame.p1.hitFlash && !suppressEvents) this.playerRig.triggerHitFlash(1.0);
+
+    this.enemyRig.setMoveState(frame.p2.anim, frame.p2.animP, frame.p2.speed);
+    this.enemyRig.setChiAura(frame.bossPhase2 ? 1.0 : frame.p2.chi / MAX_CHI);
+    if (frame.p2.hitFlash && !suppressEvents) this.enemyRig.triggerHitFlash(1.0);
+
+    this.replayP1Hp = frame.p1.hp;
+    this.replayP1MaxHp = frame.p1.maxHp;
+    this.replayP1Chi = frame.p1.chi;
+    this.replayP1Guard = frame.p1.guard;
+    this.replayP1Rounds = frame.p1.rounds;
+
+    this.replayP2Hp = frame.p2.hp;
+    this.replayP2MaxHp = frame.p2.maxHp;
+    this.replayP2Chi = frame.p2.chi;
+    this.replayP2Guard = frame.p2.guard;
+    this.replayP2Rounds = frame.p2.rounds;
+
+    this.replayRoundNum = frame.round;
+    this.replayTimerSec = frame.roundTimer;
+    this.replayRoundBanner = frame.banner;
+    this.replayComboCount = frame.combo;
+    this.replayBossPhase2 = !!frame.bossPhase2;
+    this.camZoomBoost = Math.max(this.camZoomBoost, frame.camZoom);
+    if (!suppressEvents) {
+      this.shakeIntensity = Math.max(this.shakeIntensity, frame.shake);
+    }
+
+    if (this.replayCameraAngle === 'director') {
+      if (frame.banner) {
+        this.replayDirectorMode = 'ko_orbit';
+        this.replayDirectorShot = 'KO Orbit';
+      } else if (this.replayDirectorTimer <= 0) {
+        if (frame.p1.anim === 'special' || frame.p1.anim === 'finisher') {
+          this.replayDirectorMode = 'push_p1';
+          this.replayDirectorShot = 'Hero Low-Angle';
+          this.replayDirectorTimer = 1.8;
+        } else if (frame.p2.anim === 'special' || frame.p2.anim === 'finisher' || frame.bossPhase2) {
+          this.replayDirectorMode = 'push_p2';
+          this.replayDirectorShot = 'Rival Push-In';
+          this.replayDirectorTimer = 1.6;
+        } else {
+          const cycle = Math.floor(timeSec / 4.2) % 3;
+          if (cycle === 0) {
+            this.replayDirectorMode = 'neutral';
+            this.replayDirectorShot = 'Sideline Cut';
+          } else if (cycle === 1) {
+            this.replayDirectorMode = 'shoulder';
+            this.replayDirectorShot = 'Shoulder Cam';
+          } else {
+            this.replayDirectorMode = 'ko_orbit';
+            this.replayDirectorShot = 'Crane Orbit';
+          }
+          this.replayDirectorTimer = 1.4;
+        }
+      }
+    } else {
+      this.replayDirectorShot =
+        this.replayCameraAngle === 'broadcast'
+          ? 'Broadcast'
+          : this.replayCameraAngle === 'low_hero'
+            ? 'Low Hero'
+            : this.replayCameraAngle === 'orbit'
+              ? '360° Orbit'
+              : 'Over-Shoulder';
+    }
+  }
+
+  private updateReplayPlayback(dt: number): void {
+    if (!this.activeReplay) {
+      this.exitReplayPlayback();
+      return;
+    }
+    if (this.replayDirectorTimer > 0) {
+      this.replayDirectorTimer = Math.max(0, this.replayDirectorTimer - dt);
+    }
+
+    const playDt = this.replayPlaying ? dt * this.replaySpeed : 0;
+    if (this.replayPlaying) {
+      this.replayTime = Math.min(this.activeReplay.durationSec, this.replayTime + playDt);
+      this.applyReplaySample(this.replayTime, false);
+      if (this.replayTime >= this.activeReplay.durationSec) {
+        this.replayPlaying = false;
+      }
+    } else {
+      this.applyReplaySample(this.replayTime, true);
+    }
+
+    const rigDt = this.replayPlaying ? Math.min(0.05, Math.max(0.002, playDt)) : 0.0001;
+    this.playerRig.update(rigDt);
+    this.enemyRig.update(rigDt);
+    this.particles.update(this.replayPlaying ? Math.max(dt * 0.5, playDt) : dt * 0.2, xb.core.camera.position);
+    this.updateCamera(dt);
+
+    this.hudThrottle += dt;
+    if (this.hudThrottle >= 0.05) {
+      this.hudThrottle = 0;
+      this.pushHud();
+    }
+  }
+
+  private updatePlayerExploration(dt: number): void {
+    this.keyTouchProvider?.setAllowArrows(true);
+    const input = this.inputHub.poll(dt, performance.now());
+    const f = input.moveZ;
+    const s = input.moveX;
+
+    if (f !== 0 || s !== 0) {
+      const len = Math.hypot(f, s);
+      const vx = (s / len) * 4.2;
+      const vz = (-f / len) * 4.2;
+      this.playerPos.x += vx * dt;
+      this.playerPos.z += vz * dt;
+      const maxExplore = ARENAS[this.arenaId].ringRadius + 3.8;
+      if (this.playerPos.length() > maxExplore) {
+        this.playerPos.setLength(maxExplore);
+      }
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.rotation.y = Math.atan2(vx, vz);
+      this.playerRig.setMoveState('walk', 0, 1);
+    } else {
+      this.playerRig.setMoveState('idle', 0, 0);
+    }
+
+    // Check realm portal proximity
+    if (this.arena) {
+      for (const p of this.arena.portals) {
+        if (this.playerPos.distanceTo(p.position) < 1.35) {
+          if (this.save.unlockedArenas.includes(p.targetArena)) {
+            this.loadArena(p.targetArena);
+            this.triggerCallout(ARENAS[p.targetArena].name.toUpperCase());
+            this.pushHud();
+            break;
+          } else {
+            this.triggerCallout(`WIN ${ARENAS[p.targetArena].unlockWins} DUEL TO UNLOCK`);
+          }
+        }
+      }
+    }
+  }
+
+  private updateCamera(dt: number): void {
+    const cam = xb.core.camera;
+    const damp = 1 - Math.exp(-5.5 * dt);
+
+    if (this.phase === GamePhase.REPLAY) {
+      const midX = (this.playerPos.x + this.enemyPos.x) * 0.5;
+      const midZ = (this.playerPos.z + this.enemyPos.z) * 0.5;
+      const span = Math.max(2.1, this.playerPos.distanceTo(this.enemyPos));
+      const mode: string =
+        this.replayCameraAngle === 'director'
+          ? this.replayDirectorMode
+          : this.replayCameraAngle;
+
+      if (mode === 'low_hero' || mode === 'push_p1') {
+        // Dramatic low-angle push-in beside Player 1 looking past into opponent
+        this._scratchA.subVectors(this.enemyPos, this.playerPos).setY(0).normalize();
+        this._scratchB.set(-this._scratchA.z, 0, this._scratchA.x);
+        this._camTarget
+          .copy(this.playerPos)
+          .addScaledVector(this._scratchA, -1.95)
+          .addScaledVector(this._scratchB, 1.35)
+          .setY(1.02);
+        this._camLook.set(midX, 1.32, midZ);
+      } else if (mode === 'push_p2') {
+        this._scratchA.subVectors(this.playerPos, this.enemyPos).setY(0).normalize();
+        this._scratchB.set(-this._scratchA.z, 0, this._scratchA.x);
+        this._camTarget
+          .copy(this.enemyPos)
+          .addScaledVector(this._scratchA, -2.05)
+          .addScaledVector(this._scratchB, -1.3)
+          .setY(1.12);
+        this._camLook.set(midX, 1.34, midZ);
+      } else if (mode === 'orbit' || mode === 'ko_orbit') {
+        const ang = this.replayTime * 0.65 + 0.5;
+        const radius = mode === 'ko_orbit' ? 3.9 : 4.6;
+        this._camTarget.set(
+          midX + Math.sin(ang) * radius,
+          1.95 + Math.sin(this.replayTime * 0.9) * 0.35,
+          midZ + Math.cos(ang) * radius,
+        );
+        this._camLook.set(midX, 1.28, midZ);
+      } else if (mode === 'shoulder') {
+        this._scratchA.subVectors(this.enemyPos, this.playerPos).setY(0).normalize();
+        this._scratchB.set(-this._scratchA.z, 0, this._scratchA.x);
+        this._camTarget
+          .copy(this.playerPos)
+          .addScaledVector(this._scratchA, -2.25)
+          .addScaledVector(this._scratchB, 0.95)
+          .setY(1.72);
+        this._camLook.set(this.enemyPos.x, 1.28, this.enemyPos.z);
+      } else {
+        // Sideline Broadcast / Director Neutral
+        this._camTarget.set(midX + 3.45 + span * 0.38, 2.35, midZ + 2.75 + span * 0.42);
+        this._camLook.set(midX, 1.2, midZ);
+      }
+    } else if (this.phase === GamePhase.TITLE) {
+      const orbitA = this.simTime * 0.22;
+      this._camTarget.set(Math.sin(orbitA) * 5.6, 2.55, Math.cos(orbitA) * 5.6);
+      this._camLook.set(0, 1.2, 0);
+    } else if (this.phase === GamePhase.VICTORY) {
+      // Sweeping slow-motion low-angle hero orbit framing both the winner and skyward fireworks
+      const orbitA = this.victoryOrbitAngle + this.victoryTime * 0.34;
+      const radius = 4.6 + Math.sin(this.victoryTime * 0.6) * 0.45;
+      const camY = 1.65 + Math.sin(this.victoryTime * 0.45) * 0.38;
+      this._camTarget.set(
+        this.playerPos.x + Math.sin(orbitA) * radius,
+        camY,
+        this.playerPos.z + Math.cos(orbitA) * radius,
+      );
+      this._camLook.set(this.playerPos.x, 2.05, this.playerPos.z);
+    } else if (this.bossCutsceneTimer > 0) {
+      // Dramatic low-angle push-in onto Boss Vaelor entering Phase 2
+      this._camTarget.set(this.enemyPos.x + 2.4, 1.85, this.enemyPos.z + 2.6);
+      this._camLook.set(this.enemyPos.x, 1.45, this.enemyPos.z);
+    } else if (this.phase === GamePhase.EXPLORE) {
+      this._camTarget.set(this.playerPos.x, 3.3, this.playerPos.z + 5.8);
+      this._camLook.set(this.playerPos.x, 1.1, this.playerPos.z - 0.8);
+    } else if (this.mode === 'server_arena') {
+      // Tactical wide arena view framing up to 8 simultaneous fighters
+      const srv = this.authClient.getSnapshot();
+      let cx = 0;
+      let cz = 0;
+      let count = 0;
+      for (const f of srv.fighters) {
+        if (!f.ko) {
+          cx += f.x;
+          cz += f.z;
+          count++;
+        }
+      }
+      if (count > 0) {
+        cx /= count;
+        cz /= count;
+      }
+      const wideSpan = Math.max(3.6, count > 2 ? 6.2 : 3.8);
+      this._camTarget.set(cx + 3.8, 3.35 + (count > 2 ? 0.8 : 0), cz + wideSpan * 1.05);
+      this._camLook.set(cx, 1.15, cz);
+    } else {
+      // Dynamic side-three-quarter fighting camera keeping both fighters cleanly framed
+      const midX = (this.playerPos.x + this.enemyPos.x) * 0.5;
+      const midZ = (this.playerPos.z + this.enemyPos.z) * 0.5;
+      const span = Math.max(2.2, this.playerPos.distanceTo(this.enemyPos));
+      this._camTarget.set(midX + 3.25 + span * 0.35, 2.18, midZ + 2.65 + span * 0.42);
+      this._camLook.set(midX, 1.18, midZ);
+    }
+
+    cam.position.lerp(this._camTarget, damp);
+
+    // Dynamic FOV zoom punch on heavy hits, parries, finishers, specials & boss surge
+    if (this.camZoomBoost > 0.01) {
+      this.camZoomBoost = Math.max(0, this.camZoomBoost - dt * 14);
+    }
+    if (cam instanceof THREE.PerspectiveCamera) {
+      const targetFov = this.baseCamFov - this.camZoomBoost;
+      if (Math.abs(cam.fov - targetFov) > 0.08) {
+        cam.fov += (targetFov - cam.fov) * (1 - Math.exp(-10 * dt));
+        cam.updateProjectionMatrix();
+      }
+    }
+
+    // Decaying camera shake on heavy strikes
+    if (this.shakeIntensity > 0.002) {
+      cam.position.x += (Math.random() - 0.5) * this.shakeIntensity;
+      cam.position.y += (Math.random() - 0.5) * this.shakeIntensity;
+      this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 1.15);
+    }
+
+    cam.lookAt(this._camLook);
+    this.handTrails?.update(dt, cam);
+  }
+
+  private launchVictoryFirework(openingSalvo: boolean): void {
+    const palettes = [
+      [0xf7dc9b, 0xffbe55, 0xff6e4a], // Gold & ember
+      [0x5fb8ff, 0xa8e0ff, 0xf7dc9b], // Azure & gold
+      [0x38d9a9, 0x9bf2d3, 0xffffff], // Jade & white
+      [0xff6952, 0xffd166, 0xff9ec4], // Crimson & sakura
+    ];
+    const shells = openingSalvo ? 3 : 1;
+    for (let i = 0; i < shells; i++) {
+      const angle = this.victoryOrbitAngle + Math.PI + (Math.random() - 0.5) * 2.2;
+      const dist = 3.2 + Math.random() * 4.8;
+      const height = 3.6 + Math.random() * 2.6;
+      this._scratchA.set(
+        this.playerPos.x + Math.sin(angle) * dist,
+        height,
+        this.playerPos.z + Math.cos(angle) * dist,
+      );
+      const pal = palettes[(this.fireworkCount + i) % palettes.length];
+      this.particles.spawnFirework(this._scratchA, pal, openingSalvo ? 48 : 58);
+    }
+    this.fireworkCount += shells;
+    this.sound.playFireworkPop();
+  }
+
+  private pushHud(): void {
+    const gSnap = this.gesture?.getSnapshot();
+    const isRep = this.phase === GamePhase.REPLAY && !!this.activeReplay;
+    const snapshot: CombatSnapshot = {
+      phase: this.phase,
+      mode: isRep && this.activeReplay ? this.activeReplay.mode : this.mode,
+      difficulty: isRep && this.activeReplay ? this.activeReplay.difficulty : this.difficulty,
+      arenaId: isRep && this.activeReplay ? this.activeReplay.arenaId : this.arenaId,
+      styleId: isRep && this.activeReplay ? this.activeReplay.styleId : this.styleId,
+      playerHp: isRep ? this.replayP1Hp : this.playerHp,
+      playerMaxHp: isRep ? this.replayP1MaxHp : PLAYER_MAX_HP,
+      playerChi: isRep ? this.replayP1Chi : this.playerChi,
+      enemyHp: isRep ? this.replayP2Hp : this.enemyHp,
+      enemyMaxHp: isRep ? this.replayP2MaxHp : this.enemyMaxHp,
+      enemyChi: isRep ? this.replayP2Chi : this.enemyChi,
+      enemyAiState: this.lastEnemyAiState,
+      enemyPhase: isRep ? (this.replayBossPhase2 ? 2 : 1) : this.ai.getPhase(),
+      enemyTelegraphKind: isRep ? 'none' : this.enemyTelegraphKind,
+      bossCutsceneActive: isRep ? false : this.bossCutsceneTimer > 0,
+      roundNumber: isRep ? this.replayRoundNum : this.roundNumber,
+      playerRounds: isRep ? this.replayP1Rounds : this.playerRounds,
+      enemyRounds: isRep ? this.replayP2Rounds : this.enemyRounds,
+      roundsToWin: ROUNDS_TO_WIN,
+      roundBanner: isRep ? this.replayRoundBanner : this.roundBanner,
+      roundTimer: isRep ? this.replayTimerSec : this.roundTimer,
+      comboCount: isRep ? this.replayComboCount : this.comboCount,
+      enemyComboCount: this.enemyComboCount,
+      score: isRep && this.activeReplay ? this.activeReplay.score : this.score,
+      hitsLanded: this.hitsLanded,
+      hitsBlocked: this.hitsBlocked,
+      callout: this.callout,
+      calloutId: this.calloutId,
+      cameraStatus: this.cameraStatus,
+      gestureLabel: this.gestureLabel || gSnap?.label || 'Idle',
+      handsDetected: gSnap?.handsDetected ?? 0,
+      leftSpeed: gSnap?.leftSpeed ?? 0,
+      rightSpeed: gSnap?.rightSpeed ?? 0,
+      leftPower: gSnap?.leftPower ?? 0,
+      rightPower: gSnap?.rightPower ?? 0,
+      leftPose: gSnap?.leftPose ?? 'none',
+      rightPose: gSnap?.rightPose ?? 'none',
+      leftCurlRatio: gSnap?.leftCurlRatio ?? 0,
+      rightCurlRatio: gSnap?.rightCurlRatio ?? 0,
+      avgHandScale: gSnap?.avgHandScale ?? 0,
+      frameLuma: gSnap?.frameLuma ?? 0.5,
+      peakThrustVel: gSnap?.peakThrustVel ?? 0,
+      p1FinisherReady: isRep ? false : this.p1FinisherReady,
+      p2FinisherReady: isRep ? false : this.enemyFinisherReady,
+      p1ComboRoute: isRep ? 0 : this.p1FinisherReady ? 3 : Math.min(3, this.p1ChainStage),
+      p1FinisherBranch: isRep ? 'none' : this.p1MoveBranch,
+      p1FinisherWindow:
+        isRep || !this.p1FinisherReady
+          ? 0
+          : Math.max(0, Math.min(1, this.p1FinisherWindowTimer / 2.6)),
+      playerGuard: isRep ? this.replayP1Guard : this.playerGuard,
+      enemyGuard: isRep ? this.replayP2Guard : this.enemyGuard,
+      arcadeStage: this.arcadeStage,
+      arcadeTotalStages: ARENA_ORDER.length,
+      playerDamageFlash: isRep ? 0 : this.playerDamageFlash,
+      vrmP1Name: isRep && this.activeReplay ? this.activeReplay.playerName : this.playerRig?.getVrmInfo()?.name ?? '',
+      vrmP2Name: isRep && this.activeReplay ? this.activeReplay.opponentName : this.enemyRig?.getVrmInfo()?.name ?? '',
+      vrmP1Meta: (() => {
+        const info = this.playerRig?.getVrmInfo();
+        if (!info) return '';
+        const s = info.retargetStats;
+        return `${info.version} · ${s.mappedRequired}/${s.totalRequired} bones · ${Math.round(info.triangles / 1000)}k tris${s.hasSpringBones ? ' · Spring' : ''}`;
+      })(),
+      vrmP2Meta: (() => {
+        const info = this.enemyRig?.getVrmInfo();
+        if (!info) return '';
+        const s = info.retargetStats;
+        return `${info.version} · ${s.mappedRequired}/${s.totalRequired} bones · ${Math.round(info.triangles / 1000)}k tris${s.hasSpringBones ? ' · Spring' : ''}`;
+      })(),
+      vrmP1Warning: this.playerRig?.getVrmInfo()?.mobileWarning ?? '',
+      vrmP2Warning: this.enemyRig?.getVrmInfo()?.mobileWarning ?? '',
+      vrmAutoAi: this.autoAiVrm,
+      onlineStatus: this.net?.status ?? 'idle',
+      onlineRole: this.net?.role ?? 'none',
+      onlineRoomCode: this.net?.roomCode ?? '',
+      onlineOfferToken: this.net?.offerToken ?? '',
+      onlineAnswerToken: this.net?.answerToken ?? '',
+      onlineInviteUrl: this.net?.inviteUrl ?? '',
+      onlineSignalMode: this.net?.signalMode ?? 'local_code',
+      onlineRttMs: this.net?.rttMs ?? 0,
+      onlineError: this.net?.error ?? '',
+      onlineLocalName: this.net?.localName ?? this.save.fighterProfile.name ?? 'Fighter',
+      onlinePeerName: this.net?.peerName ?? 'Friend',
+      onlinePeerStyle: this.net?.peerStyle ?? FighterStyleId.BOXING,
+      onlineRoster: this.net?.roster ?? [],
+      onlineMaxPlayers: MAX_ROOM_PLAYERS,
+      onlineMyGroupRole: this.net?.myGroupRole ?? 'none',
+      gamePack: isRep && this.activeReplay ? this.activeReplay.gamePack : this.gamePack,
+      inputProviders: this.inputHub?.getProviderInfos() ?? [],
+      serverRoom: this.authClient?.getSnapshot() ?? null,
+      replays: this.replayStore.getSummaries(),
+      lastReplayId: this.lastRecordedReplay?.id ?? '',
+      lastReplaySaved: this.lastReplaySaved,
+      replayState: isRep && this.activeReplay
+        ? {
+            replayId: this.activeReplay.id,
+            title: `${this.activeReplay.playerName} vs ${this.activeReplay.opponentName} · ${this.activeReplay.playerRounds}-${this.activeReplay.enemyRounds}`,
+            playing: this.replayPlaying,
+            currentTime: this.replayTime,
+            duration: this.activeReplay.durationSec,
+            speed: this.replaySpeed,
+            cameraAngle: this.replayCameraAngle,
+            activeDirectorShot: this.replayDirectorShot,
+            markers: this.replayMarkers,
+          }
+        : null,
+      dailyTrial:
+        this.mode === 'daily' && this.dailyPlan
+          ? {
+              dateKey: this.dailyPlan.dateKey,
+              planName: this.dailyPlan.name,
+              stageIndex: this.dailyStageIdx,
+              totalStages: this.dailyPlan.stages.length,
+              stageTitle: this.dailyPlan.stages[this.dailyStageIdx]?.title ?? '',
+              steps: this.dailyPlan.stages[this.dailyStageIdx]?.steps ?? [],
+              currentStep: this.dailyStepIdx,
+              timeLeft: this.dailyTimeLeft,
+              timeLimit: this.dailyPlan.stages[this.dailyStageIdx]?.timeLimit ?? 15,
+              mistakeFlash: this.dailyMistakeTimer > 0,
+              alreadyClearedToday:
+                this.save.dailyTrial.lastCompletedDate === this.dailyPlan.dateKey,
+              dailyStreak: this.save.dailyTrial.streak,
+            }
+          : null,
+      training: this.training,
+      customAbilityProgress: isRep ? null : this.customProgressSnap,
+      unlockMessage: this.unlockMessage,
+      save: this.save,
+      isBoss: this.arenaId === ArenaId.DARK_ARENA,
+    };
+    this.hud.render(snapshot);
+  }
+
+  dispose() {
+    window.removeEventListener('keydown', this.onKeyDownBound);
+    window.removeEventListener('keyup', this.onKeyUpBound);
+    window.removeEventListener('blur', this.onBlurBound);
+    window.removeEventListener('pointerdown', this.onPointerDownBound);
+    this.inputHub?.dispose();
+    this.authClient?.dispose();
+    this.clearRemoteRigs();
+    this.gesture?.dispose();
+    this.net?.dispose();
+    this.handTrails?.dispose();
+    this.hud?.dispose();
+    this.arena?.dispose();
+    this.playerRig?.dispose();
+    this.enemyRig?.dispose();
+    if (this.p2CustomVrm) {
+      this.p2CustomVrm.dispose();
+      this.p2CustomVrm = null;
+    }
+    this.packVfx?.dispose();
+    this.particles?.dispose();
+    this.textures?.dispose();
+    this.sound?.dispose();
+    if (this.envRT) {
+      if (xb.scene.environment === this.envRT.texture) {
+        xb.scene.environment = null;
+      }
+      this.envRT.dispose();
+      this.envRT = null;
+    }
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const options = new xb.Options();
+  options.enableVR();
+  xb.add(new PalmStrikeScript());
+  xb.init(options).catch((err) => {
+    console.error('PalmStrike initialization error:', err);
+  });
+});

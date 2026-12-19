@@ -1,0 +1,232 @@
+import { AIState, MoveType } from './types.ts';
+
+export interface AIDecision {
+  state: AIState;
+  stateElapsed: number;
+  stateDuration: number;
+  move: MoveType;
+  desiredAdvance: number; // -1 retreat, 0 hold, +1 approach
+  triggerTelegraphAudio?: boolean;
+  executeAttack?: MoveType;
+  bossPhase2Triggered?: boolean;
+}
+
+export class CombatAI {
+  private state: AIState = AIState.OBSERVE;
+  private stateTimer = 0;
+  private stateDuration = 0.8;
+  private currentMove: MoveType = MoveType.NONE;
+  private difficulty = 1;
+  private attackExecuted = false;
+
+  // Player pattern memory (sliding stats)
+  private leftBias = 0;
+  private rightBias = 0;
+  private recentAttacks = 0;
+  private playerBlockTime = 0;
+  private patternDecayTimer = 0;
+
+  // Boss phase tracking
+  private phase = 1;
+  private bossSpecialCooldown = 8.0;
+
+  public reset(difficulty: number): void {
+    this.difficulty = difficulty;
+    this.state = AIState.IDLE;
+    this.stateTimer = 0;
+    this.stateDuration = 0.65;
+    this.currentMove = MoveType.NONE;
+    this.attackExecuted = false;
+    this.leftBias = 0;
+    this.rightBias = 0;
+    this.recentAttacks = 0;
+    this.playerBlockTime = 0;
+    this.phase = 1;
+    this.bossSpecialCooldown = 7.5;
+  }
+
+  public getState(): AIState {
+    return this.state;
+  }
+
+  public getPhase(): number {
+    return this.phase;
+  }
+
+  public getCurrentMove(): MoveType {
+    return this.currentMove;
+  }
+
+  public recordPlayerMove(move: MoveType): void {
+    if (move === MoveType.LEFT_PUNCH) {
+      this.leftBias = Math.min(6, this.leftBias + 1);
+      this.recentAttacks = Math.min(6, this.recentAttacks + 1);
+    } else if (move === MoveType.RIGHT_PUNCH) {
+      this.rightBias = Math.min(6, this.rightBias + 1);
+      this.recentAttacks = Math.min(6, this.recentAttacks + 1);
+    } else if (move === MoveType.SPECIAL) {
+      this.recentAttacks = Math.min(6, this.recentAttacks + 2);
+    }
+  }
+
+  public isBlocking(): boolean {
+    return this.state === AIState.DEFEND;
+  }
+
+  public getDefenseReduction(): number {
+    if (this.state !== AIState.DEFEND) return 0;
+    return this.currentMove === MoveType.STRONG_GUARD ? 0.8 : 0.62;
+  }
+
+  public forceHitstun(duration: number): void {
+    this.state = AIState.RECOVER;
+    this.stateTimer = 0;
+    this.stateDuration = duration;
+    this.currentMove = MoveType.NONE;
+    this.attackExecuted = false;
+  }
+
+  public update(
+    dt: number,
+    distance: number,
+    enemyHpRatio: number,
+    playerIsBlocking: boolean,
+    isTrainingMode: boolean,
+    speedMult = 1.0,
+    aggressionMult = 1.0,
+  ): AIDecision {
+    this.stateTimer += dt;
+    this.patternDecayTimer += dt;
+    if (this.bossSpecialCooldown > 0) this.bossSpecialCooldown -= dt;
+
+    if (this.patternDecayTimer >= 1.2) {
+      this.patternDecayTimer = 0;
+      this.leftBias = Math.max(0, this.leftBias - 0.5);
+      this.rightBias = Math.max(0, this.rightBias - 0.5);
+      this.recentAttacks = Math.max(0, this.recentAttacks - 0.6);
+    }
+
+    if (playerIsBlocking) {
+      this.playerBlockTime += dt;
+    } else {
+      this.playerBlockTime = Math.max(0, this.playerBlockTime - dt * 1.5);
+    }
+
+    let bossPhase2Triggered = false;
+    // Boss enters Phase 2 below 50% HP
+    if (this.difficulty >= 3 && enemyHpRatio < 0.5 && this.phase === 1) {
+      this.phase = 2;
+      this.bossSpecialCooldown = 2.0;
+      bossPhase2Triggered = true;
+    }
+
+    let triggerTelegraphAudio = false;
+    let executeAttack: MoveType | undefined;
+
+    // In Training mode, the opponent mostly holds guard / throws gentle telegraphed jabs
+    const speedFactor = isTrainingMode
+      ? 0.55
+      : (0.85 + this.difficulty * 0.22 + (this.phase === 2 ? 0.22 : 0)) * speedMult;
+
+    if (this.state === AIState.ATTACK && !this.attackExecuted && this.stateTimer >= this.stateDuration * 0.42) {
+      this.attackExecuted = true;
+      executeAttack = this.currentMove;
+    }
+    if (this.state === AIState.SPECIAL && !this.attackExecuted && this.stateTimer >= this.stateDuration * 0.48) {
+      this.attackExecuted = true;
+      executeAttack = MoveType.SPECIAL;
+    }
+
+    let desiredAdvance = 0;
+    if (distance > 2.45) {
+      desiredAdvance = 1;
+    } else if (distance < 1.55) {
+      desiredAdvance = -0.35;
+    }
+
+    if (this.stateTimer >= this.stateDuration) {
+      this.stateTimer = 0;
+      this.attackExecuted = false;
+
+      if (this.state === AIState.TELEGRAPH) {
+        this.state = AIState.ATTACK;
+        this.stateDuration = (this.currentMove === MoveType.HEAVY_STRIKE ? 0.46 : 0.34) / (0.85 + speedFactor * 0.15);
+      } else if (this.state === AIState.ATTACK || this.state === AIState.SPECIAL) {
+        this.state = AIState.RECOVER;
+        this.stateDuration = isTrainingMode
+          ? 1.15
+          : Math.max(0.32, (0.78 - this.difficulty * 0.14) / (this.phase === 2 ? 1.2 : 1.0));
+        this.currentMove = MoveType.NONE;
+      } else {
+        // Decision tree based on range & observed player habits
+        if (distance > 2.65) {
+          this.state = AIState.APPROACH;
+          this.stateDuration = 0.55;
+          this.currentMove = MoveType.NONE;
+        } else if (
+          !isTrainingMode &&
+          this.difficulty >= 3 &&
+          this.bossSpecialCooldown <= 0 &&
+          Math.random() < (this.phase === 2 ? 0.55 : 0.25)
+        ) {
+          this.state = AIState.SPECIAL;
+          this.currentMove = MoveType.SPECIAL;
+          this.stateDuration = 0.85;
+          this.bossSpecialCooldown = this.phase === 2 ? 6.5 : 10.0;
+          triggerTelegraphAudio = true;
+        } else if (
+          this.recentAttacks >= 2.2 &&
+          Math.random() < (0.22 + this.difficulty * 0.14) * aggressionMult
+        ) {
+          // Adapt: defend against rapid combo spam!
+          this.state = AIState.DEFEND;
+          const strongBias = Math.abs(this.leftBias - this.rightBias) > 1.8;
+          this.currentMove =
+            strongBias && this.difficulty >= 2
+              ? MoveType.STRONG_GUARD
+              : MoveType.BLOCK;
+          this.stateDuration = 0.55 + Math.random() * 0.3;
+        } else if (Math.random() < (isTrainingMode ? 0.28 : (0.45 + this.difficulty * 0.12) * aggressionMult)) {
+          // Telegraph an attack; use heavy guard-break if player turtles too long
+          this.state = AIState.TELEGRAPH;
+          const guardBreak =
+            !isTrainingMode &&
+            (this.playerBlockTime > 1.05 || (this.phase === 2 && Math.random() < 0.45));
+          if (guardBreak) {
+            this.currentMove = MoveType.HEAVY_STRIKE;
+            this.stateDuration = Math.max(0.46, 0.64 / speedMult);
+          } else {
+            this.currentMove =
+              Math.random() < 0.5 ? MoveType.LEFT_PUNCH : MoveType.RIGHT_PUNCH;
+            this.stateDuration = isTrainingMode
+              ? 0.78
+              : Math.max(0.28, (0.58 - this.difficulty * 0.08) / speedMult);
+          }
+          triggerTelegraphAudio = true;
+        } else {
+          this.state = AIState.OBSERVE;
+          this.currentMove = MoveType.NONE;
+          this.stateDuration = isTrainingMode ? 0.85 : Math.max(0.24, (0.62 - this.difficulty * 0.1) / speedMult);
+        }
+      }
+    }
+
+    return {
+      state: this.state,
+      stateElapsed: this.stateTimer,
+      stateDuration: Math.max(0.01, this.stateDuration),
+      move: this.currentMove,
+      desiredAdvance:
+        this.state === AIState.APPROACH
+          ? 1
+          : this.state === AIState.ATTACK || this.state === AIState.SPECIAL
+            ? 0.2
+            : this.state === AIState.RECOVER
+              ? -0.25
+              : desiredAdvance * 0.3,
+      triggerTelegraphAudio,
+      executeAttack,
+      bossPhase2Triggered,
+    };
+  }
+}

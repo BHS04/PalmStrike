@@ -1,0 +1,286 @@
+import { CombatSnapshot } from './types.ts';
+import { VRM_PRESET_ORDER, VRM_PRESETS, VrmPresetId } from './vrmPresets.ts';
+
+export interface VrmStudioCallbacks {
+  onLoadVrm: (slot: 'p1' | 'p2', file: File) => Promise<void>;
+  onLoadVrmPreset: (slot: 'p1' | 'p2', presetId: VrmPresetId) => Promise<void>;
+  onLoadVrmUrl: (slot: 'p1' | 'p2', url: string) => Promise<void>;
+  onToggleAutoAiVrm: (enabled: boolean) => void;
+  onDownloadPresetVrm: (presetId: VrmPresetId) => Promise<void>;
+  onResetVrm: (slot: 'p1' | 'p2') => void;
+  onVisibilityChange: (open: boolean) => void;
+}
+
+/**
+ * Character Studio modal allowing players to import .vrm 0.x / 1.0 avatars
+ * via file picker, drag-and-drop, URL, or built-in VRM 1.0 starter presets
+ * with full skeletal retargeting for both the player and AI fighters.
+ */
+export class VrmStudioModal {
+  private readonly el: HTMLDivElement;
+  private readonly callbacks: VrmStudioCallbacks;
+  private open = false;
+  private loadingSlot: 'p1' | 'p2' | null = null;
+  private errorMsg = '';
+
+  private p1NameEl!: HTMLDivElement;
+  private p1MetaEl!: HTMLDivElement;
+  private p1WarnEl!: HTMLDivElement;
+  private p1ResetBtn!: HTMLButtonElement;
+  private p1SlotEl!: HTMLDivElement;
+  private p1UrlInput!: HTMLInputElement;
+
+  private p2NameEl!: HTMLDivElement;
+  private p2MetaEl!: HTMLDivElement;
+  private p2WarnEl!: HTMLDivElement;
+  private p2ResetBtn!: HTMLButtonElement;
+  private p2SlotEl!: HTMLDivElement;
+  private p2UrlInput!: HTMLInputElement;
+
+  private autoAiToggle!: HTMLInputElement;
+  private errEl!: HTMLDivElement;
+
+  constructor(root: HTMLElement, callbacks: VrmStudioCallbacks) {
+    this.callbacks = callbacks;
+    this.el = document.createElement('div');
+    this.el.className = 'ps-studio-overlay hidden';
+
+    const buildPresetButtons = (slot: 'p1' | 'p2') =>
+      VRM_PRESET_ORDER.map((id) => {
+        const def = VRM_PRESETS[id];
+        const accentHex = `#${def.accentColor.toString(16).padStart(6, '0')}`;
+        return `<button class="ps-vrm-preset-btn" data-slot="${slot}" data-preset="${id}" title="${def.subtitle}">
+          <span class="ps-vrm-swatch" style="background:${accentHex};"></span>
+          <span>${def.name}</span>
+        </button>`;
+      }).join('');
+
+    this.el.innerHTML = `
+      <div class="ps-studio-card" role="dialog" aria-label="VRM Character Studio">
+        <div class="ps-studio-head">
+          <div>
+            <h2 class="ps-studio-title">VRM Character Studio</h2>
+            <p class="ps-studio-sub">Powered by @pixiv/three-vrm VRMLoaderPlugin · Skeletal IK retargeting for Player &amp; AI fighters.</p>
+          </div>
+          <button class="ps-tut-close" id="ps-vrm-close">Close</button>
+        </div>
+
+        <label class="ps-vrm-toggle-row">
+          <input type="checkbox" id="ps-vrm-auto-ai" />
+          <div>
+            <span class="ps-vrm-slot-lbl">Auto-Retarget Arena AI Fighters to VRM Presets</span>
+            <span class="ps-vrm-meta" style="display:block;">Assigns a distinct VRM 1.0 opponent per arena automatically when P2 slot has no pinned custom file.</span>
+          </div>
+        </label>
+
+        <div class="ps-studio-grid">
+          <div class="ps-vrm-slot" id="ps-vrm-p1-slot">
+            <span class="ps-vrm-slot-lbl">Player 1 &middot; Your Fighter</span>
+            <div class="ps-vrm-slot-name" id="ps-vrm-p1-name">Built-in Martial Artist</div>
+            <div class="ps-vrm-meta" id="ps-vrm-p1-meta">Stylized rig &middot; Procedural PBR</div>
+            <div class="ps-vrm-warn hidden" id="ps-vrm-p1-warn"></div>
+
+            <div class="ps-vrm-actions">
+              <label class="ps-file-btn">
+                Upload .VRM
+                <input type="file" accept=".vrm" id="ps-vrm-p1-file" hidden />
+              </label>
+              <button class="ps-btn-secondary hidden" id="ps-vrm-p1-reset">Reset</button>
+            </div>
+
+            <div class="ps-vrm-url-row">
+              <input type="url" class="ps-vrm-url-input" id="ps-vrm-p1-url" placeholder="https://.../avatar.vrm" />
+              <button class="ps-btn-secondary" id="ps-vrm-p1-url-btn">Load URL</button>
+            </div>
+
+            <span class="ps-vrm-slot-lbl" style="margin-top:2px;">Starter VRM 1.0 Presets</span>
+            <div class="ps-vrm-presets">
+              ${buildPresetButtons('p1')}
+            </div>
+          </div>
+
+          <div class="ps-vrm-slot" id="ps-vrm-p2-slot">
+            <span class="ps-vrm-slot-lbl">AI Fighter / P2 Slot</span>
+            <div class="ps-vrm-slot-name" id="ps-vrm-p2-name">Arena Champion</div>
+            <div class="ps-vrm-meta" id="ps-vrm-p2-meta">Default opponent rig</div>
+            <div class="ps-vrm-warn hidden" id="ps-vrm-p2-warn"></div>
+
+            <div class="ps-vrm-actions">
+              <label class="ps-file-btn">
+                Upload .VRM
+                <input type="file" accept=".vrm" id="ps-vrm-p2-file" hidden />
+              </label>
+              <button class="ps-btn-secondary hidden" id="ps-vrm-p2-reset">Reset</button>
+            </div>
+
+            <div class="ps-vrm-url-row">
+              <input type="url" class="ps-vrm-url-input" id="ps-vrm-p2-url" placeholder="https://.../rival.vrm" />
+              <button class="ps-btn-secondary" id="ps-vrm-p2-url-btn">Load URL</button>
+            </div>
+
+            <span class="ps-vrm-slot-lbl" style="margin-top:2px;">AI Rival VRM Presets</span>
+            <div class="ps-vrm-presets">
+              ${buildPresetButtons('p2')}
+            </div>
+          </div>
+        </div>
+
+        <div class="ps-vrm-export-bar">
+          <span class="ps-vrm-meta">Need a starter .vrm file? Export a VRM 1.0 preset:</span>
+          <button class="ps-btn-secondary" id="ps-vrm-dl-ronin">Download Ronin.vrm</button>
+        </div>
+
+        <div class="ps-studio-err hidden" id="ps-vrm-err"></div>
+        <p class="ps-studio-note">
+          Drop any <strong>.vrm</strong> file onto either card (saved locally on your device via IndexedDB). VRM 0.x &amp; 1.0 humanoid bones are retargeted with 2-bone arm IK, finger clench, spring bones, look-at gaze, facial expressions, and Game Pack weapons (Katanas, Gauntlets, Focus Orbs).
+        </p>
+      </div>
+    `;
+    root.appendChild(this.el);
+
+    this.p1NameEl = this.el.querySelector('#ps-vrm-p1-name')!;
+    this.p1MetaEl = this.el.querySelector('#ps-vrm-p1-meta')!;
+    this.p1WarnEl = this.el.querySelector('#ps-vrm-p1-warn')!;
+    this.p1ResetBtn = this.el.querySelector('#ps-vrm-p1-reset')!;
+    this.p1SlotEl = this.el.querySelector('#ps-vrm-p1-slot')!;
+    this.p1UrlInput = this.el.querySelector('#ps-vrm-p1-url')!;
+
+    this.p2NameEl = this.el.querySelector('#ps-vrm-p2-name')!;
+    this.p2MetaEl = this.el.querySelector('#ps-vrm-p2-meta')!;
+    this.p2WarnEl = this.el.querySelector('#ps-vrm-p2-warn')!;
+    this.p2ResetBtn = this.el.querySelector('#ps-vrm-p2-reset')!;
+    this.p2SlotEl = this.el.querySelector('#ps-vrm-p2-slot')!;
+    this.p2UrlInput = this.el.querySelector('#ps-vrm-p2-url')!;
+
+    this.autoAiToggle = this.el.querySelector('#ps-vrm-auto-ai')!;
+    this.errEl = this.el.querySelector('#ps-vrm-err')!;
+
+    this.el.querySelector('#ps-vrm-close')!.addEventListener('click', () => this.close());
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) this.close();
+    });
+
+    this.autoAiToggle.addEventListener('change', () => {
+      this.callbacks.onToggleAutoAiVrm(this.autoAiToggle.checked);
+    });
+
+    const runLoad = async (slot: 'p1' | 'p2', task: () => Promise<void>) => {
+      this.loadingSlot = slot;
+      this.errorMsg = '';
+      this.errEl.classList.add('hidden');
+      this.updateLoadingText(slot);
+      try {
+        await task();
+      } catch (err) {
+        this.errorMsg = err instanceof Error ? err.message : 'Failed to load VRM file.';
+        this.errEl.textContent = this.errorMsg;
+        this.errEl.classList.remove('hidden');
+      } finally {
+        this.loadingSlot = null;
+      }
+    };
+
+    const wireFileAndDrop = (
+      selector: string,
+      slotEl: HTMLDivElement,
+      slot: 'p1' | 'p2',
+    ) => {
+      const input = this.el.querySelector<HTMLInputElement>(selector)!;
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        input.value = '';
+        if (!file) return;
+        await runLoad(slot, () => this.callbacks.onLoadVrm(slot, file));
+      });
+
+      slotEl.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        slotEl.classList.add('drag-over');
+      });
+      slotEl.addEventListener('dragleave', () => {
+        slotEl.classList.remove('drag-over');
+      });
+      slotEl.addEventListener('drop', (e) => {
+        e.preventDefault();
+        slotEl.classList.remove('drag-over');
+        const file = e.dataTransfer?.files?.[0];
+        if (!file) return;
+        void runLoad(slot, () => this.callbacks.onLoadVrm(slot, file));
+      });
+    };
+
+    wireFileAndDrop('#ps-vrm-p1-file', this.p1SlotEl, 'p1');
+    wireFileAndDrop('#ps-vrm-p2-file', this.p2SlotEl, 'p2');
+
+    this.el.querySelector('#ps-vrm-p1-url-btn')!.addEventListener('click', () => {
+      const url = this.p1UrlInput.value.trim();
+      void runLoad('p1', () => this.callbacks.onLoadVrmUrl('p1', url));
+    });
+    this.el.querySelector('#ps-vrm-p2-url-btn')!.addEventListener('click', () => {
+      const url = this.p2UrlInput.value.trim();
+      void runLoad('p2', () => this.callbacks.onLoadVrmUrl('p2', url));
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('.ps-vrm-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const slot = btn.dataset.slot as 'p1' | 'p2';
+        const presetId = btn.dataset.preset as VrmPresetId;
+        void runLoad(slot, () => this.callbacks.onLoadVrmPreset(slot, presetId));
+      });
+    });
+
+    this.el.querySelector('#ps-vrm-dl-ronin')!.addEventListener('click', () => {
+      void this.callbacks.onDownloadPresetVrm('ronin_zero');
+    });
+
+    this.p1ResetBtn.addEventListener('click', () => this.callbacks.onResetVrm('p1'));
+    this.p2ResetBtn.addEventListener('click', () => this.callbacks.onResetVrm('p2'));
+  }
+
+  private updateLoadingText(slot: 'p1' | 'p2'): void {
+    if (slot === 'p1') this.p1NameEl.textContent = 'Loading VRM...';
+    else this.p2NameEl.textContent = 'Loading VRM...';
+  }
+
+  public isOpen(): boolean {
+    return this.open;
+  }
+
+  public show(): void {
+    this.open = true;
+    this.el.classList.remove('hidden');
+    this.callbacks.onVisibilityChange(true);
+  }
+
+  public close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.el.classList.add('hidden');
+    this.callbacks.onVisibilityChange(false);
+  }
+
+  public render(snap: CombatSnapshot): void {
+    if (!this.open) return;
+    this.autoAiToggle.checked = snap.vrmAutoAi;
+
+    const p1Custom = !!snap.vrmP1Name;
+    this.p1NameEl.textContent =
+      this.loadingSlot === 'p1' ? 'Loading VRM...' : snap.vrmP1Name || 'Built-in Martial Artist';
+    this.p1MetaEl.textContent = snap.vrmP1Meta || 'Stylized rig · Procedural PBR';
+    this.p1WarnEl.textContent = snap.vrmP1Warning;
+    this.p1WarnEl.classList.toggle('hidden', !snap.vrmP1Warning);
+    this.p1ResetBtn.classList.toggle('hidden', !p1Custom);
+
+    const p2Custom = !!snap.vrmP2Name;
+    this.p2NameEl.textContent =
+      this.loadingSlot === 'p2' ? 'Loading VRM...' : snap.vrmP2Name || 'Arena Champion';
+    this.p2MetaEl.textContent = snap.vrmP2Meta || 'Default opponent rig';
+    this.p2WarnEl.textContent = snap.vrmP2Warning;
+    this.p2WarnEl.classList.toggle('hidden', !snap.vrmP2Warning);
+    this.p2ResetBtn.classList.toggle('hidden', !p2Custom);
+  }
+
+  public dispose(): void {
+    this.el.remove();
+  }
+}

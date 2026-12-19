@@ -1,0 +1,378 @@
+import { GamePackId } from './platform/gamePack.ts';
+import { FighterStyleId, MoveType } from './types.ts';
+
+export type ServerRoomMode = '1v1' | '4v4' | 'royale';
+export type TeamSide = 'red' | 'blue' | 'ffa' | 'spectator';
+
+export interface AuthFighterState {
+  id: string;
+  name: string;
+  styleId: FighterStyleId;
+  team: TeamSide;
+  x: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  chi: number;
+  guard: number;
+  move: MoveType;
+  moveProgress: number;
+  blocking: boolean;
+  strongGuard: boolean;
+  dodging: boolean;
+  hitstun: boolean;
+  ko: boolean;
+  kills: number;
+  deaths: number;
+}
+
+export interface AuthCombatEvent {
+  id: number;
+  kind: 'hit' | 'parry' | 'block' | 'break' | 'ko' | 'slip';
+  x: number;
+  z: number;
+  text: string;
+  targetId: string;
+  attackerId: string;
+}
+
+export interface AuthRoomSummary {
+  code: string;
+  mode: ServerRoomMode;
+  gamePack: GamePackId;
+  players: number;
+  maxPlayers: number;
+  spectators: number;
+  phase: 'lobby' | 'fighting' | 'ended';
+}
+
+export interface AuthRoomSnapshot {
+  connected: boolean;
+  status: 'idle' | 'connecting' | 'connected' | 'error' | 'disconnected';
+  error: string;
+  roomCode: string;
+  mode: ServerRoomMode;
+  gamePack: GamePackId;
+  phase: 'lobby' | 'fighting' | 'ended';
+  selfId: string;
+  hostId: string;
+  selfTeam: TeamSide;
+  roundTimer: number;
+  redScore: number;
+  blueScore: number;
+  winnerText: string;
+  maxPlayers: number;
+  spectatorCount: number;
+  rttMs: number;
+  fighters: AuthFighterState[];
+  recentEvents: AuthCombatEvent[];
+}
+
+export interface AuthoritativeInputPayload {
+  moveX: number;
+  moveZ: number;
+  action: MoveType;
+  pressed: boolean;
+  blocking: boolean;
+  strongGuard: boolean;
+}
+
+/**
+ * WebSocket client for the server-authoritative multi-room arena engine.
+ * Clients transmit ONLY normalized movement axes and actions; the server
+ * simulates movement, collisions, damage, parries, and victory conditions.
+ */
+export class AuthoritativeRoomClient {
+  private ws: WebSocket | null = null;
+  private seq = 1;
+  private pingTimer: number | null = null;
+  private seenEventIds = new Set<number>();
+
+  private state: AuthRoomSnapshot = {
+    connected: false,
+    status: 'idle',
+    error: '',
+    roomCode: '',
+    mode: '4v4',
+    gamePack: 'hand_combat',
+    phase: 'lobby',
+    selfId: '',
+    hostId: '',
+    selfTeam: 'red',
+    roundTimer: 99,
+    redScore: 0,
+    blueScore: 0,
+    winnerText: '',
+    maxPlayers: 8,
+    spectatorCount: 0,
+    rttMs: 0,
+    fighters: [],
+    recentEvents: [],
+  };
+
+  private readonly onSnapshot: (snap: AuthRoomSnapshot) => void;
+  private readonly onEvents?: (events: AuthCombatEvent[]) => void;
+
+  constructor(
+    onSnapshot: (snap: AuthRoomSnapshot) => void,
+    onEvents?: (events: AuthCombatEvent[]) => void,
+  ) {
+    this.onSnapshot = onSnapshot;
+    this.onEvents = onEvents;
+  }
+
+  public getSnapshot(): AuthRoomSnapshot {
+    return this.state;
+  }
+
+  public get isConnected(): boolean {
+    return this.state.connected && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  public async listRooms(): Promise<AuthRoomSummary[]> {
+    try {
+      const res = await fetch('/api/rooms');
+      if (!res.ok) return [];
+      const data = (await res.json()) as { rooms?: AuthRoomSummary[] };
+      return Array.isArray(data.rooms) ? data.rooms : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private getWsEndpoint(): string {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws/arena`;
+  }
+
+  public connectAndJoin(opts: {
+    action: 'create' | 'join';
+    roomCode?: string;
+    mode: ServerRoomMode;
+    gamePack: GamePackId;
+    name: string;
+    styleId: FighterStyleId;
+    spectate?: boolean;
+  }): void {
+    this.disconnect();
+    this.state = {
+      ...this.state,
+      connected: false,
+      status: 'connecting',
+      error: '',
+      mode: opts.mode,
+      gamePack: opts.gamePack,
+    };
+    this.onSnapshot(this.state);
+
+    try {
+      const ws = new WebSocket(this.getWsEndpoint());
+      this.ws = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: opts.action === 'create' ? 'create_room' : 'join_room',
+            roomCode: opts.roomCode,
+            mode: opts.mode,
+            gamePack: opts.gamePack,
+            name: opts.name || 'Fighter',
+            styleId: opts.styleId,
+            spectate: !!opts.spectate,
+          }),
+        );
+        this.startPing();
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          if (msg.type === 'pong' && typeof msg.ts === 'number') {
+            this.state = {
+              ...this.state,
+              rttMs: Math.max(0, Math.round(performance.now() - msg.ts)),
+            };
+            this.onSnapshot(this.state);
+            return;
+          }
+          if (msg.type === 'error' && typeof msg.message === 'string') {
+            this.state = {
+              ...this.state,
+              status: 'error',
+              error: msg.message,
+            };
+            this.onSnapshot(this.state);
+            return;
+          }
+          if (msg.type === 'joined') {
+            this.state = {
+              ...this.state,
+              connected: true,
+              status: 'connected',
+              error: '',
+              selfId: String(msg.selfId ?? ''),
+              roomCode: String(msg.roomCode ?? ''),
+              selfTeam: (msg.team as TeamSide) ?? 'red',
+            };
+            this.onSnapshot(this.state);
+            return;
+          }
+          if (msg.type === 'room_state') {
+            const events = Array.isArray(msg.events)
+              ? (msg.events as AuthCombatEvent[])
+              : [];
+            const fresh: AuthCombatEvent[] = [];
+            for (const e of events) {
+              if (!this.seenEventIds.has(e.id)) {
+                this.seenEventIds.add(e.id);
+                fresh.push(e);
+              }
+            }
+            if (this.seenEventIds.size > 400) {
+              const keep = Array.from(this.seenEventIds).slice(-120);
+              this.seenEventIds = new Set(keep);
+            }
+
+            const fighters = Array.isArray(msg.fighters)
+              ? (msg.fighters as AuthFighterState[])
+              : [];
+            const selfFighter = fighters.find((f) => f.id === this.state.selfId);
+
+            this.state = {
+              ...this.state,
+              connected: true,
+              status: 'connected',
+              error: '',
+              roomCode: String(msg.roomCode ?? this.state.roomCode),
+              mode: (msg.mode as ServerRoomMode) ?? this.state.mode,
+              gamePack: (msg.gamePack as GamePackId) ?? this.state.gamePack,
+              phase: (msg.phase as 'lobby' | 'fighting' | 'ended') ?? 'lobby',
+              hostId: String(msg.hostId ?? ''),
+              selfTeam: selfFighter?.team ?? this.state.selfTeam,
+              roundTimer: typeof msg.roundTimer === 'number' ? msg.roundTimer : 99,
+              redScore: typeof msg.redScore === 'number' ? msg.redScore : 0,
+              blueScore: typeof msg.blueScore === 'number' ? msg.blueScore : 0,
+              winnerText: String(msg.winnerText ?? ''),
+              maxPlayers: typeof msg.maxPlayers === 'number' ? msg.maxPlayers : 8,
+              spectatorCount:
+                typeof msg.spectatorCount === 'number' ? msg.spectatorCount : 0,
+              fighters,
+              recentEvents: fresh,
+            };
+            this.onSnapshot(this.state);
+            if (fresh.length > 0) this.onEvents?.(fresh);
+          }
+        } catch {
+          // ignore malformed server frame
+        }
+      };
+
+      ws.onerror = () => {
+        this.state = {
+          ...this.state,
+          connected: false,
+          status: 'error',
+          error: 'Authoritative room server unreachable.',
+        };
+        this.onSnapshot(this.state);
+      };
+
+      ws.onclose = () => {
+        this.stopPing();
+        if (this.state.status !== 'idle' && this.state.status !== 'error') {
+          this.state = {
+            ...this.state,
+            connected: false,
+            status: 'disconnected',
+          };
+          this.onSnapshot(this.state);
+        }
+      };
+    } catch {
+      this.state = {
+        ...this.state,
+        connected: false,
+        status: 'error',
+        error: 'Failed to open WebSocket connection.',
+      };
+      this.onSnapshot(this.state);
+    }
+  }
+
+  public startRoomMatch(): void {
+    if (!this.isConnected) return;
+    this.ws!.send(JSON.stringify({ type: 'start_match' }));
+  }
+
+  public updateRoomSettings(mode: ServerRoomMode, gamePack: GamePackId): void {
+    if (!this.isConnected) return;
+    this.ws!.send(JSON.stringify({ type: 'room_config', mode, gamePack }));
+  }
+
+  public switchTeam(team: TeamSide): void {
+    if (!this.isConnected) return;
+    this.ws!.send(JSON.stringify({ type: 'switch_team', team }));
+  }
+
+  public sendInput(payload: AuthoritativeInputPayload): void {
+    if (!this.isConnected) return;
+    this.ws!.send(
+      JSON.stringify({
+        type: 'input',
+        seq: this.seq++,
+        moveX: Number(payload.moveX.toFixed(3)),
+        moveZ: Number(payload.moveZ.toFixed(3)),
+        action: payload.action,
+        pressed: payload.pressed,
+        blocking: payload.blocking,
+        strongGuard: payload.strongGuard,
+      }),
+    );
+  }
+
+  private startPing(): void {
+    this.stopPing();
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'ping', ts: performance.now() }));
+      }
+    }, 1500);
+  }
+
+  private stopPing(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  public disconnect(): void {
+    this.stopPing();
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.seenEventIds.clear();
+    this.state = {
+      ...this.state,
+      connected: false,
+      status: 'idle',
+      roomCode: '',
+      fighters: [],
+      recentEvents: [],
+      winnerText: '',
+      error: '',
+    };
+    this.onSnapshot(this.state);
+  }
+
+  public dispose(): void {
+    this.disconnect();
+  }
+}

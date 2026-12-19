@@ -1,0 +1,833 @@
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocket, WebSocketServer } from 'ws';
+
+type RoomMode = '1v1' | '4v4' | 'royale';
+type GamePackId = 'hand_combat' | 'sword_duel' | 'wrestling_brawl' | 'sorcery_clash';
+type TeamSide = 'red' | 'blue' | 'ffa' | 'spectator';
+
+interface PackTuning {
+  dmg: number;
+  range: number;
+  speed: number;
+  chi: number;
+}
+
+const PACK_TUNING: Record<GamePackId, PackTuning> = {
+  hand_combat: { dmg: 1.0, range: 1.0, speed: 1.0, chi: 1.0 },
+  sword_duel: { dmg: 1.12, range: 1.28, speed: 0.96, chi: 1.05 },
+  wrestling_brawl: { dmg: 1.22, range: 0.95, speed: 0.92, chi: 1.15 },
+  sorcery_clash: { dmg: 0.96, range: 1.45, speed: 1.08, chi: 1.35 },
+};
+
+const MOVE_SPECS: Record<
+  string,
+  { dmg: number; range: number; dur: number; chi: number; guardBreak?: boolean }
+> = {
+  left_punch: { dmg: 9, range: 1.75, dur: 0.34, chi: 10 },
+  right_punch: { dmg: 12, range: 1.85, dur: 0.4, chi: 14 },
+  heavy_strike: { dmg: 20, range: 2.0, dur: 0.62, chi: 18, guardBreak: true },
+  special: { dmg: 28, range: 2.5, dur: 0.72, chi: 0, guardBreak: true },
+  dodge_left: { dmg: 0, range: 0, dur: 0.34, chi: 0 },
+  dodge_right: { dmg: 0, range: 0, dur: 0.34, chi: 0 },
+};
+
+interface ServerFighter {
+  id: string;
+  name: string;
+  styleId: string;
+  team: TeamSide;
+  x: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  chi: number;
+  guard: number;
+  move: string;
+  moveTimer: number;
+  moveDur: number;
+  hitDone: boolean;
+  blocking: boolean;
+  strongGuard: boolean;
+  parryTimer: number;
+  dodgeTimer: number;
+  hitstunTimer: number;
+  respawnTimer: number;
+  ko: boolean;
+  kills: number;
+  deaths: number;
+  inputX: number;
+  inputZ: number;
+}
+
+interface RoomEvent {
+  id: number;
+  kind: 'hit' | 'parry' | 'block' | 'break' | 'ko' | 'slip';
+  x: number;
+  z: number;
+  text: string;
+  targetId: string;
+  attackerId: string;
+  ttl: number;
+}
+
+interface ClientConn {
+  id: string;
+  ws: WebSocket;
+  roomCode: string | null;
+  spectator: boolean;
+  name: string;
+  styleId: string;
+}
+
+interface ArenaRoom {
+  code: string;
+  mode: RoomMode;
+  gamePack: GamePackId;
+  phase: 'lobby' | 'fighting' | 'ended';
+  hostId: string;
+  roundTimer: number;
+  redScore: number;
+  blueScore: number;
+  winnerText: string;
+  nextEventId: number;
+  fighters: Map<string, ServerFighter>;
+  clients: Map<string, ClientConn>;
+  events: RoomEvent[];
+}
+
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const RING_RADIUS = 5.6;
+
+function genRoomCode(): string {
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
+  }
+  return out;
+}
+
+function maxFightersForMode(mode: RoomMode): number {
+  return mode === '1v1' ? 2 : 8;
+}
+
+function pickTeam(room: ArenaRoom): TeamSide {
+  if (room.mode === 'royale') return 'ffa';
+  let red = 0;
+  let blue = 0;
+  for (const f of room.fighters.values()) {
+    if (f.team === 'red') red++;
+    else if (f.team === 'blue') blue++;
+  }
+  return red <= blue ? 'red' : 'blue';
+}
+
+function assignSpawns(room: ArenaRoom): void {
+  const reds: ServerFighter[] = [];
+  const blues: ServerFighter[] = [];
+  const ffas: ServerFighter[] = [];
+  for (const f of room.fighters.values()) {
+    if (f.team === 'red') reds.push(f);
+    else if (f.team === 'blue') blues.push(f);
+    else ffas.push(f);
+  }
+
+  reds.forEach((f, idx) => {
+    const spread = (idx - (reds.length - 1) * 0.5) * 1.35;
+    f.x = spread;
+    f.z = 2.4;
+    f.yaw = Math.PI;
+  });
+  blues.forEach((f, idx) => {
+    const spread = (idx - (blues.length - 1) * 0.5) * 1.35;
+    f.x = spread;
+    f.z = -2.4;
+    f.yaw = 0;
+  });
+  ffas.forEach((f, idx) => {
+    const angle = (idx / Math.max(1, ffas.length)) * Math.PI * 2;
+    f.x = Math.sin(angle) * 2.8;
+    f.z = Math.cos(angle) * 2.8;
+    f.yaw = Math.atan2(-f.x, -f.z);
+  });
+}
+
+function resetFighterForFight(f: ServerFighter): void {
+  f.hp = 100;
+  f.maxHp = 100;
+  f.chi = 30;
+  f.guard = 0;
+  f.move = 'none';
+  f.moveTimer = 0;
+  f.moveDur = 0;
+  f.hitDone = false;
+  f.blocking = false;
+  f.strongGuard = false;
+  f.parryTimer = 0;
+  f.dodgeTimer = 0;
+  f.hitstunTimer = 0;
+  f.respawnTimer = 0;
+  f.ko = false;
+  f.kills = 0;
+  f.deaths = 0;
+}
+
+function pushEvent(
+  room: ArenaRoom,
+  ev: Omit<RoomEvent, 'id' | 'ttl'>,
+): void {
+  room.events.push({
+    ...ev,
+    id: room.nextEventId++,
+    ttl: 1.5,
+  });
+  if (room.events.length > 24) {
+    room.events.splice(0, room.events.length - 24);
+  }
+}
+
+function broadcastRoom(room: ArenaRoom): void {
+  let spectators = 0;
+  for (const c of room.clients.values()) {
+    if (c.spectator) spectators++;
+  }
+  const payload = JSON.stringify({
+    type: 'room_state',
+    roomCode: room.code,
+    mode: room.mode,
+    gamePack: room.gamePack,
+    phase: room.phase,
+    hostId: room.hostId,
+    roundTimer: Number(room.roundTimer.toFixed(1)),
+    redScore: room.redScore,
+    blueScore: room.blueScore,
+    winnerText: room.winnerText,
+    maxPlayers: maxFightersForMode(room.mode),
+    spectatorCount: spectators,
+    fighters: Array.from(room.fighters.values()).map((f) => ({
+      id: f.id,
+      name: f.name,
+      styleId: f.styleId,
+      team: f.team,
+      x: Number(f.x.toFixed(3)),
+      z: Number(f.z.toFixed(3)),
+      yaw: Number(f.yaw.toFixed(3)),
+      hp: Math.round(f.hp),
+      maxHp: f.maxHp,
+      chi: Math.round(f.chi),
+      guard: Math.round(f.guard),
+      move: f.move,
+      moveProgress: f.moveDur > 0 ? Number(Math.min(1, f.moveTimer / f.moveDur).toFixed(2)) : 0,
+      blocking: f.blocking,
+      strongGuard: f.strongGuard,
+      dodging: f.dodgeTimer > 0,
+      hitstun: f.hitstunTimer > 0,
+      ko: f.ko,
+      kills: f.kills,
+      deaths: f.deaths,
+    })),
+    events: room.events.map(({ ttl: _ttl, ...rest }) => rest),
+  });
+
+  for (const c of room.clients.values()) {
+    if (c.ws.readyState === WebSocket.OPEN) {
+      c.ws.send(payload);
+    }
+  }
+}
+
+function stepRoom(room: ArenaRoom, dt: number): void {
+  // Expire transient combat events
+  for (let i = room.events.length - 1; i >= 0; i--) {
+    room.events[i].ttl -= dt;
+    if (room.events[i].ttl <= 0) room.events.splice(i, 1);
+  }
+
+  if (room.phase !== 'fighting') return;
+
+  room.roundTimer = Math.max(0, room.roundTimer - dt);
+  const pack = PACK_TUNING[room.gamePack] ?? PACK_TUNING.hand_combat;
+  const list = Array.from(room.fighters.values());
+
+  // 1. Update timers, movement & attacks
+  for (const f of list) {
+    if (f.parryTimer > 0) f.parryTimer = Math.max(0, f.parryTimer - dt);
+    if (f.dodgeTimer > 0) f.dodgeTimer = Math.max(0, f.dodgeTimer - dt);
+    if (f.hitstunTimer > 0) f.hitstunTimer = Math.max(0, f.hitstunTimer - dt);
+    if (!f.blocking && !f.strongGuard && f.guard > 0) {
+      f.guard = Math.max(0, f.guard - dt * 15);
+    }
+
+    if (f.ko) {
+      if (room.mode !== 'royale' && f.respawnTimer > 0) {
+        f.respawnTimer -= dt;
+        if (f.respawnTimer <= 0) {
+          f.ko = false;
+          f.hp = f.maxHp;
+          f.guard = 0;
+          f.chi = Math.min(100, f.chi + 20);
+          f.x = (Math.random() - 0.5) * 3.0;
+          f.z = f.team === 'red' ? 2.6 : f.team === 'blue' ? -2.6 : 0;
+        }
+      }
+      continue;
+    }
+
+    // Face nearest active opponent
+    let nearest: ServerFighter | null = null;
+    let bestD2 = Infinity;
+    for (const other of list) {
+      if (other.id === f.id || other.ko) continue;
+      if (room.mode !== 'royale' && other.team === f.team) continue;
+      const dx = other.x - f.x;
+      const dz = other.z - f.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        nearest = other;
+      }
+    }
+
+    if (nearest) {
+      f.yaw = Math.atan2(nearest.x - f.x, nearest.z - f.z);
+    }
+
+    // Move along world-space or facing-relative axes
+    const spd =
+      f.hitstunTimer > 0
+        ? 0
+        : f.move !== 'none' || f.blocking || f.strongGuard
+          ? 0.9
+          : 3.1 * pack.speed;
+    if (spd > 0 && (f.inputX !== 0 || f.inputZ !== 0)) {
+      const fwdX = Math.sin(f.yaw);
+      const fwdZ = Math.cos(f.yaw);
+      const rightX = -fwdZ;
+      const rightZ = fwdX;
+      f.x += (fwdX * f.inputZ + rightX * f.inputX) * spd * dt;
+      f.z += (fwdZ * f.inputZ + rightZ * f.inputX) * spd * dt;
+    }
+
+    const len = Math.hypot(f.x, f.z);
+    if (len > RING_RADIUS) {
+      f.x = (f.x / len) * RING_RADIUS;
+      f.z = (f.z / len) * RING_RADIUS;
+    }
+
+    if (f.move !== 'none') {
+      f.moveTimer += dt;
+      const prog = f.moveDur > 0 ? f.moveTimer / f.moveDur : 1;
+      if (!f.hitDone && prog >= 0.36) {
+        f.hitDone = true;
+        resolveAuthoritativeHit(room, f, pack);
+      }
+      if (f.moveTimer >= f.moveDur) {
+        f.move = 'none';
+        f.moveTimer = 0;
+        f.moveDur = 0;
+      }
+    }
+  }
+
+  // 2. Push apart overlapping fighters
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.ko) continue;
+    for (let j = i + 1; j < list.length; j++) {
+      const b = list[j];
+      if (b.ko) continue;
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const dist = Math.hypot(dx, dz);
+      const minSep = 0.95;
+      if (dist > 0.001 && dist < minSep) {
+        const push = (minSep - dist) * 0.5;
+        const nx = dx / dist;
+        const nz = dz / dist;
+        a.x -= nx * push;
+        a.z -= nz * push;
+        b.x += nx * push;
+        b.z += nz * push;
+      }
+    }
+  }
+
+  // 3. Check match win conditions
+  const targetScore = room.mode === '1v1' ? 2 : 8;
+  if (room.mode === 'royale') {
+    const alive = list.filter((f) => !f.ko);
+    if (list.length >= 2 && alive.length <= 1) {
+      room.phase = 'ended';
+      room.winnerText = alive[0]
+        ? `${alive[0].name.toUpperCase()} WINS ROYALE!`
+        : 'DRAW MATCH!';
+    } else if (room.roundTimer <= 0) {
+      const sorted = [...list].sort((a, b) => b.kills - a.kills || b.hp - a.hp);
+      room.phase = 'ended';
+      room.winnerText = sorted[0]
+        ? `${sorted[0].name.toUpperCase()} TOPS ROYALE!`
+        : 'TIME UP!';
+    }
+  } else {
+    if (room.redScore >= targetScore) {
+      room.phase = 'ended';
+      room.winnerText = room.mode === '1v1' ? 'TEAM RED WINS!' : 'TEAM RED VICTORY!';
+    } else if (room.blueScore >= targetScore) {
+      room.phase = 'ended';
+      room.winnerText = room.mode === '1v1' ? 'TEAM BLUE WINS!' : 'TEAM BLUE VICTORY!';
+    } else if (room.roundTimer <= 0) {
+      room.phase = 'ended';
+      room.winnerText =
+        room.redScore > room.blueScore
+          ? 'TEAM RED VICTORY!'
+          : room.blueScore > room.redScore
+            ? 'TEAM BLUE VICTORY!'
+            : 'DRAW MATCH!';
+    }
+  }
+}
+
+function resolveAuthoritativeHit(
+  room: ArenaRoom,
+  attacker: ServerFighter,
+  pack: PackTuning,
+): void {
+  const spec = MOVE_SPECS[attacker.move];
+  if (!spec || spec.dmg <= 0) return;
+  const maxRange = spec.range * pack.range + 0.35;
+
+  for (const target of room.fighters.values()) {
+    if (target.id === attacker.id || target.ko) continue;
+    if (room.mode !== 'royale' && target.team === attacker.team) continue;
+
+    const dx = target.x - attacker.x;
+    const dz = target.z - attacker.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > maxRange) continue;
+
+    // Require target roughly in front of attacker's facing cone (~115 deg)
+    if (dist > 0.2) {
+      const dot = (dx / dist) * Math.sin(attacker.yaw) + (dz / dist) * Math.cos(attacker.yaw);
+      if (dot < 0.25 && attacker.move !== 'special') continue;
+    }
+
+    if (target.dodgeTimer > 0) {
+      target.chi = Math.min(100, target.chi + 14);
+      pushEvent(room, {
+        kind: 'slip',
+        x: target.x,
+        z: target.z,
+        text: 'SLIP!',
+        targetId: target.id,
+        attackerId: attacker.id,
+      });
+      continue;
+    }
+
+    const blocking = target.blocking || target.strongGuard;
+    if (blocking && target.parryTimer > 0 && attacker.move !== 'special') {
+      target.parryTimer = 0;
+      target.chi = Math.min(100, target.chi + 22);
+      attacker.hitstunTimer = 0.5;
+      attacker.move = 'none';
+      pushEvent(room, {
+        kind: 'parry',
+        x: target.x,
+        z: target.z,
+        text: 'PARRY!',
+        targetId: target.id,
+        attackerId: attacker.id,
+      });
+      continue;
+    }
+
+    const guardBroken = blocking && !!spec.guardBreak && !target.strongGuard;
+    if (blocking && !guardBroken) {
+      const chip = Math.max(1, Math.round(spec.dmg * pack.dmg * (target.strongGuard ? 0.14 : 0.28)));
+      target.guard = Math.min(100, target.guard + (attacker.move === 'heavy_strike' ? 35 : 18));
+      if (target.guard >= 100) {
+        target.guard = 0;
+        target.hitstunTimer = 0.72;
+        target.blocking = false;
+        target.strongGuard = false;
+        pushEvent(room, {
+          kind: 'break',
+          x: target.x,
+          z: target.z,
+          text: 'CRUSH!',
+          targetId: target.id,
+          attackerId: attacker.id,
+        });
+      } else {
+        target.hp = Math.max(1, target.hp - chip);
+        attacker.chi = Math.min(100, attacker.chi + 5 * pack.chi);
+        pushEvent(room, {
+          kind: 'block',
+          x: target.x,
+          z: target.z,
+          text: `-${chip}`,
+          targetId: target.id,
+          attackerId: attacker.id,
+        });
+      }
+      continue;
+    }
+
+    const dmg = Math.round(spec.dmg * pack.dmg * (guardBroken ? 1.18 : 1.0));
+    target.hp = Math.max(0, target.hp - dmg);
+    target.hitstunTimer = guardBroken ? 0.52 : 0.24;
+    target.move = 'none';
+    attacker.chi = Math.min(100, attacker.chi + spec.chi * pack.chi);
+
+    if (dist > 0.05) {
+      const pushDist = attacker.move === 'special' ? 0.65 : 0.28;
+      target.x += (dx / dist) * pushDist;
+      target.z += (dz / dist) * pushDist;
+    }
+
+    pushEvent(room, {
+      kind: guardBroken ? 'break' : 'hit',
+      x: target.x,
+      z: target.z,
+      text: `-${dmg}`,
+      targetId: target.id,
+      attackerId: attacker.id,
+    });
+
+    if (target.hp <= 0) {
+      target.ko = true;
+      target.deaths += 1;
+      target.respawnTimer = 2.6;
+      attacker.kills += 1;
+      if (attacker.team === 'red') room.redScore += 1;
+      else if (attacker.team === 'blue') room.blueScore += 1;
+      pushEvent(room, {
+        kind: 'ko',
+        x: target.x,
+        z: target.z,
+        text: 'K.O.!',
+        targetId: target.id,
+        attackerId: attacker.id,
+      });
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const app = express();
+  app.use(express.json());
+
+  const rooms = new Map<string, ArenaRoom>();
+  let clientSeq = 1;
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, rooms: rooms.size });
+  });
+
+  app.get('/api/rooms', (_req, res) => {
+    const list = Array.from(rooms.values()).map((r) => {
+      let spectators = 0;
+      for (const c of r.clients.values()) {
+        if (c.spectator) spectators++;
+      }
+      return {
+        code: r.code,
+        mode: r.mode,
+        gamePack: r.gamePack,
+        players: r.fighters.size,
+        maxPlayers: maxFightersForMode(r.mode),
+        spectators,
+        phase: r.phase,
+      };
+    });
+    res.json({ rooms: list });
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws/arena' });
+
+  const detachClient = (conn: ClientConn) => {
+    if (!conn.roomCode) return;
+    const room = rooms.get(conn.roomCode);
+    conn.roomCode = null;
+    if (!room) return;
+
+    room.clients.delete(conn.id);
+    room.fighters.delete(conn.id);
+
+    if (room.clients.size === 0) {
+      rooms.delete(room.code);
+      return;
+    }
+
+    if (room.hostId === conn.id) {
+      const next = room.clients.keys().next().value as string | undefined;
+      if (next) room.hostId = next;
+    }
+    broadcastRoom(room);
+  };
+
+  wss.on('connection', (ws) => {
+    const conn: ClientConn = {
+      id: `p_${clientSeq++}_${Math.random().toString(36).slice(2, 6)}`,
+      ws,
+      roomCode: null,
+      spectator: false,
+      name: 'Fighter',
+      styleId: 'boxing',
+    };
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(raw)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+        return;
+      }
+
+      if (msg.type === 'create_room' || msg.type === 'join_room') {
+        detachClient(conn);
+        const mode: RoomMode =
+          msg.mode === '1v1' || msg.mode === '4v4' || msg.mode === 'royale'
+            ? msg.mode
+            : '4v4';
+        const gamePack: GamePackId =
+          msg.gamePack === 'hand_combat' ||
+          msg.gamePack === 'sword_duel' ||
+          msg.gamePack === 'wrestling_brawl' ||
+          msg.gamePack === 'sorcery_clash'
+            ? msg.gamePack
+            : 'hand_combat';
+        conn.name =
+          typeof msg.name === 'string' && msg.name.trim()
+            ? msg.name.trim().slice(0, 18)
+            : 'Fighter';
+        conn.styleId = typeof msg.styleId === 'string' ? msg.styleId : 'boxing';
+
+        let room: ArenaRoom | undefined;
+        if (msg.type === 'create_room') {
+          let code = genRoomCode();
+          while (rooms.has(code)) code = genRoomCode();
+          room = {
+            code,
+            mode,
+            gamePack,
+            phase: 'lobby',
+            hostId: conn.id,
+            roundTimer: mode === '1v1' ? 99 : 120,
+            redScore: 0,
+            blueScore: 0,
+            winnerText: '',
+            nextEventId: 1,
+            fighters: new Map(),
+            clients: new Map(),
+            events: [],
+          };
+          rooms.set(code, room);
+        } else {
+          const code = String(msg.roomCode ?? '')
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, '')
+            .slice(0, 6);
+          room = rooms.get(code);
+          if (!room) {
+            ws.send(JSON.stringify({ type: 'error', message: `Room ${code || '?'} not found.` }));
+            return;
+          }
+        }
+
+        const cap = maxFightersForMode(room.mode);
+        const asSpectator = !!msg.spectate || room.fighters.size >= cap;
+        conn.roomCode = room.code;
+        conn.spectator = asSpectator;
+        room.clients.set(conn.id, conn);
+
+        let team: TeamSide = 'spectator';
+        if (!asSpectator) {
+          team = pickTeam(room);
+          const fighter: ServerFighter = {
+            id: conn.id,
+            name: conn.name,
+            styleId: conn.styleId,
+            team,
+            x: 0,
+            z: 0,
+            yaw: 0,
+            hp: 100,
+            maxHp: 100,
+            chi: 30,
+            guard: 0,
+            move: 'none',
+            moveTimer: 0,
+            moveDur: 0,
+            hitDone: false,
+            blocking: false,
+            strongGuard: false,
+            parryTimer: 0,
+            dodgeTimer: 0,
+            hitstunTimer: 0,
+            respawnTimer: 0,
+            ko: false,
+            kills: 0,
+            deaths: 0,
+            inputX: 0,
+            inputZ: 0,
+          };
+          room.fighters.set(conn.id, fighter);
+          if (room.phase === 'lobby') assignSpawns(room);
+        }
+
+        ws.send(
+          JSON.stringify({
+            type: 'joined',
+            selfId: conn.id,
+            roomCode: room.code,
+            team,
+          }),
+        );
+        broadcastRoom(room);
+        return;
+      }
+
+      if (!conn.roomCode) return;
+      const room = rooms.get(conn.roomCode);
+      if (!room) return;
+
+      if (msg.type === 'room_config' && conn.id === room.hostId && room.phase === 'lobby') {
+        if (msg.mode === '1v1' || msg.mode === '4v4' || msg.mode === 'royale') {
+          room.mode = msg.mode;
+          for (const f of room.fighters.values()) {
+            f.team = pickTeam(room);
+          }
+          assignSpawns(room);
+        }
+        if (
+          msg.gamePack === 'hand_combat' ||
+          msg.gamePack === 'sword_duel' ||
+          msg.gamePack === 'wrestling_brawl' ||
+          msg.gamePack === 'sorcery_clash'
+        ) {
+          room.gamePack = msg.gamePack;
+        }
+        broadcastRoom(room);
+        return;
+      }
+
+      if (msg.type === 'switch_team' && !conn.spectator && room.phase === 'lobby') {
+        const f = room.fighters.get(conn.id);
+        if (f && (msg.team === 'red' || msg.team === 'blue')) {
+          f.team = msg.team;
+          assignSpawns(room);
+          broadcastRoom(room);
+        }
+        return;
+      }
+
+      if (msg.type === 'start_match' && conn.id === room.hostId) {
+        room.phase = 'fighting';
+        room.redScore = 0;
+        room.blueScore = 0;
+        room.winnerText = '';
+        room.roundTimer = room.mode === '1v1' ? 99 : 120;
+        room.events = [];
+        for (const f of room.fighters.values()) {
+          resetFighterForFight(f);
+        }
+        assignSpawns(room);
+        broadcastRoom(room);
+        return;
+      }
+
+      if (msg.type === 'input' && !conn.spectator && room.phase === 'fighting') {
+        const f = room.fighters.get(conn.id);
+        if (!f || f.ko) return;
+        const mx = typeof msg.moveX === 'number' ? msg.moveX : 0;
+        const mz = typeof msg.moveZ === 'number' ? msg.moveZ : 0;
+        f.inputX = Math.max(-1, Math.min(1, mx));
+        f.inputZ = Math.max(-1, Math.min(1, mz));
+
+        const nextBlock = !!msg.blocking;
+        const nextGuard = !!msg.strongGuard;
+        if ((nextBlock && !f.blocking) || (nextGuard && !f.strongGuard)) {
+          f.parryTimer = 0.24;
+        }
+        f.blocking = nextBlock;
+        f.strongGuard = nextGuard;
+
+        const action = typeof msg.action === 'string' ? msg.action : 'none';
+        if (
+          msg.pressed &&
+          action !== 'none' &&
+          action !== 'block' &&
+          action !== 'strong_guard' &&
+          f.move === 'none' &&
+          f.hitstunTimer <= 0
+        ) {
+          const spec = MOVE_SPECS[action];
+          if (!spec) return;
+          if (action === 'special' && f.chi < 100) return;
+          if (action === 'special') f.chi = 0;
+          const pack = PACK_TUNING[room.gamePack] ?? PACK_TUNING.hand_combat;
+          f.move = action;
+          f.moveTimer = 0;
+          f.moveDur = spec.dur / pack.speed;
+          f.hitDone = false;
+          if (action === 'dodge_left' || action === 'dodge_right') {
+            f.dodgeTimer = 0.34;
+          }
+        }
+      }
+    });
+
+    ws.on('close', () => detachClient(conn));
+    ws.on('error', () => detachClient(conn));
+  });
+
+  // 20 Hz Authoritative Simulation Tick across all independent rooms
+  setInterval(() => {
+    for (const room of rooms.values()) {
+      stepRoom(room, 0.05);
+      if (room.phase === 'fighting') {
+        broadcastRoom(room);
+      }
+    }
+  }, 50);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const distDir = path.join(__dirname, 'dist');
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      }),
+    );
+    app.use(express.static(distDir, { maxAge: '5m' }));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`PalmStrike Authoritative Arena Server listening on :${port}`);
+  });
+}
+
+void main();
