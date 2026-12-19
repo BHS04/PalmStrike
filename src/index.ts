@@ -458,12 +458,14 @@ class PalmStrikeScript extends xb.Script {
     this.hud = new GameHUD({
       onStartDuel: (id) => {
         this.sound.unlock();
+        void this.gesture.start();
         this.mode = 'solo';
         if (id !== this.arenaId) this.loadArena(id);
         this.startMatch(GamePhase.PLAYING);
       },
       onStartArcade: () => {
         this.sound.unlock();
+        void this.gesture.start();
         this.mode = 'arcade';
         this.arcadeStage = 1;
         this.score = 0;
@@ -473,16 +475,19 @@ class PalmStrikeScript extends xb.Script {
       },
       onStartTraining: () => {
         this.sound.unlock();
+        void this.gesture.start();
         this.mode = 'solo';
         this.loadArena(ArenaId.TRAINING_VILLAGE);
         this.startMatch(GamePhase.TRAINING);
       },
       onStartDailyTrial: () => {
         this.sound.unlock();
+        void this.gesture.start();
         this.startDailyTrial();
       },
       onStartVersus: (id) => {
         this.sound.unlock();
+        void this.gesture.start();
         this.mode = 'versus';
         if (id !== this.arenaId) this.loadArena(id);
         this.startMatch(GamePhase.PLAYING);
@@ -804,6 +809,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onStartOnlineMatch: () => {
         this.sound.unlock();
+        void this.gesture.start();
         this.mode = 'online';
         this.net.send({
           type: 'player_meta',
@@ -829,6 +835,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onServerCreateRoom: (mode, gamePack) => {
         this.sound.unlock();
+        void this.gesture.start();
         this.gamePack = gamePack;
         this.authClient.connectAndJoin({
           action: 'create',
@@ -840,6 +847,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onServerJoinRoom: (roomCode, spectate) => {
         this.sound.unlock();
+        void this.gesture.start();
         this.authClient.connectAndJoin({
           action: 'join',
           roomCode,
@@ -855,6 +863,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onServerStartMatch: () => {
         this.sound.unlock();
+        void this.gesture.start();
         this.authClient.startRoomMatch();
       },
       onServerLeaveRoom: () => {
