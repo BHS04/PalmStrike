@@ -138,13 +138,13 @@ function assignSpawns(room: ArenaRoom): void {
   reds.forEach((f, idx) => {
     const spread = (idx - (reds.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = 1.15;
+    f.z = 0.9;
     f.yaw = Math.PI;
   });
   blues.forEach((f, idx) => {
     const spread = (idx - (blues.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = -1.15;
+    f.z = -0.9;
     f.yaw = 0;
   });
   ffas.forEach((f, idx) => {
@@ -269,8 +269,8 @@ function stepRoom(room: ArenaRoom, dt: number): void {
           f.hp = f.maxHp;
           f.guard = 0;
           f.chi = Math.min(100, f.chi + 20);
-          f.x = (Math.random() - 0.5) * 3.0;
-          f.z = f.team === 'red' ? 2.6 : f.team === 'blue' ? -2.6 : 0;
+          f.x = (Math.random() - 0.5) * 0.8;
+          f.z = f.team === 'red' ? 0.9 : f.team === 'blue' ? -0.9 : 0;
         }
       }
       continue;
