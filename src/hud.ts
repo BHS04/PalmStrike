@@ -394,6 +394,9 @@ export class GameHUD {
   private calLeftVelMarkEl!: HTMLDivElement;
   private calRightVelMarkEl!: HTMLDivElement;
   private calCurlMarkEl!: HTMLDivElement;
+  private settingsSensitivitySlider!: HTMLInputElement;
+  private settingsSensitivityValueEl!: HTMLSpanElement;
+  private settingsCameraStatusEl!: HTMLSpanElement;
   private calPunchSlider!: HTMLInputElement;
   private calThrustSlider!: HTMLInputElement;
   private calFistSlider!: HTMLInputElement;
@@ -1259,170 +1262,189 @@ export class GameHUD {
     this.settingsEl = document.createElement('div');
     this.settingsEl.className = 'ps-settings-backdrop hidden';
     this.settingsEl.innerHTML = `
-      <div class="ps-settings-card" role="dialog" aria-label="Settings and Gesture Calibration">
+      <div class="ps-settings-card" role="dialog" aria-label="Game Settings" aria-modal="true">
         <div class="ps-tut-header">
           <div class="ps-tut-title-wrap">
-            <span class="ps-tut-eyebrow">Camera &amp; Audio</span>
-            <h2 class="ps-tut-heading">Settings &amp; Gesture Calibration</h2>
+            <span class="ps-tut-eyebrow">MAKE IT YOURS</span>
+            <h2 class="ps-tut-heading">Settings</h2>
+            <p class="ps-settings-intro">A few simple options before your next fight.</p>
           </div>
-          <button class="ps-tut-close" id="ps-cal-close">Close</button>
+          <button class="ps-tut-close" id="ps-cal-close" type="button">Close</button>
         </div>
 
-        <div class="ps-settings-grid">
-          <div class="ps-cal-col">
-            <div class="ps-tut-preview-box">
-              <canvas class="ps-tut-canvas" id="ps-cal-canvas" width="280" height="176"></canvas>
-              <div class="ps-tut-cam-overlay" id="ps-cal-cam-overlay">
-                <p id="ps-cal-cam-msg">Enable your webcam to calibrate punch speed and fist detection in real time.</p>
-                <button class="ps-btn-primary" id="ps-cal-cam-start" style="padding:8px 16px;font-size:11px;">Enable Camera</button>
+        <div class="ps-settings-basic">
+          <section class="ps-setting-section" aria-labelledby="ps-setting-camera-title">
+            <div class="ps-setting-section-head">
+              <div>
+                <span class="ps-setting-eyebrow">CONTROLS</span>
+                <h3 id="ps-setting-camera-title">Camera &amp; hand tracking</h3>
+                <p>Use your hands to punch, block and guard. A camera is optional.</p>
               </div>
+              <span class="ps-setting-status" id="ps-settings-camera-status">Camera off</span>
             </div>
-
-            <div class="ps-cal-env-row">
-              <div class="ps-cal-env-badge">
-                <span class="ps-cal-env-lbl">Lighting</span>
-                <span class="ps-cal-env-val" id="ps-cal-light-val">--</span>
+            <div class="ps-setting-row">
+              <div class="ps-setting-copy">
+                <strong>Webcam controls</strong>
+                <span>Turn hand tracking on or off.</span>
               </div>
-              <div class="ps-cal-env-badge">
-                <span class="ps-cal-env-lbl">Distance</span>
-                <span class="ps-cal-env-val" id="ps-cal-dist-val">--</span>
-              </div>
+              <button class="ps-btn-secondary ps-setting-action" id="ps-cal-cam-toggle" type="button">Enable Camera</button>
             </div>
+            <label class="ps-setting-slider">
+              <span class="ps-setting-slider-head">
+                <span>
+                  <strong>Hand sensitivity</strong>
+                  <small>Increase this if punches are not registering easily.</small>
+                </span>
+                <b id="ps-settings-sensitivity-value">1.0x</b>
+              </span>
+              <input type="range" id="ps-settings-sensitivity" min="0.5" max="2" step="0.1" value="1" />
+              <span class="ps-setting-range"><span>Less sensitive</span><span>More sensitive</span></span>
+            </label>
+          </section>
 
-            <div class="ps-cal-live-box">
-              <div class="ps-cal-meter-row">
-                <div class="ps-cal-meter-head">
-                  <span>LEFT SPEED</span>
-                  <strong id="ps-cal-lv-val">0.00</strong>
-                </div>
-                <div class="ps-cal-meter-track">
-                  <div class="ps-cal-meter-fill" id="ps-cal-lv-fill"></div>
-                  <div class="ps-cal-meter-marker" id="ps-cal-lv-mark"></div>
-                </div>
+          <section class="ps-setting-section" aria-labelledby="ps-setting-sound-title">
+            <div class="ps-setting-section-head">
+              <div>
+                <span class="ps-setting-eyebrow">AUDIO</span>
+                <h3 id="ps-setting-sound-title">Sound</h3>
+                <p>Set the fight effects and background ambience.</p>
               </div>
-              <div class="ps-cal-meter-row">
-                <div class="ps-cal-meter-head">
-                  <span>RIGHT SPEED</span>
-                  <strong id="ps-cal-rv-val">0.00</strong>
-                </div>
-                <div class="ps-cal-meter-track">
-                  <div class="ps-cal-meter-fill right" id="ps-cal-rv-fill"></div>
-                  <div class="ps-cal-meter-marker" id="ps-cal-rv-mark"></div>
-                </div>
-              </div>
-              <div class="ps-cal-meter-row">
-                <div class="ps-cal-meter-head">
-                  <span>FIST CURL RATIO</span>
-                  <strong id="ps-cal-curl-val">--</strong>
-                </div>
-                <div class="ps-cal-meter-track">
-                  <div class="ps-cal-meter-fill curl" id="ps-cal-curl-fill"></div>
-                  <div class="ps-cal-meter-marker" id="ps-cal-curl-mark"></div>
-                </div>
-              </div>
+              <button class="ps-btn-secondary ps-setting-action" id="ps-cal-mute" type="button">Audio On</button>
             </div>
+            <label class="ps-setting-slider">
+              <span class="ps-setting-slider-head">
+                <span><strong>Sound effects</strong><small>Punches, blocks and menu sounds.</small></span>
+                <b id="ps-cal-sfx-val">85%</b>
+              </span>
+              <input type="range" id="ps-cal-sfx" min="0" max="100" step="1" value="85" />
+            </label>
+            <label class="ps-setting-slider">
+              <span class="ps-setting-slider-head">
+                <span><strong>Background ambience</strong><small>Music and arena atmosphere.</small></span>
+                <b id="ps-cal-amb-val">45%</b>
+              </span>
+              <input type="range" id="ps-cal-amb" min="0" max="100" step="1" value="45" />
+            </label>
+          </section>
 
-            <button class="ps-btn-secondary ps-tut-cam-toggle" id="ps-cal-cam-toggle">Enable Camera</button>
-          </div>
+          <details class="ps-settings-advanced">
+            <summary>
+              <span>
+                <strong>Advanced hand tracking</strong>
+                <small>Calibration, camera preview and other input devices</small>
+              </span>
+              <span class="ps-settings-advanced-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="ps-settings-advanced-body">
+              <p class="ps-settings-advanced-note">These options are only needed when hand tracking does not feel right. Most players can leave them as they are.</p>
 
-          <div class="ps-cal-controls-col">
-            <div style="display:flex;flex-direction:column;gap:12px;">
-              <div class="ps-cal-presets" id="ps-cal-presets">
-                <span class="ps-cal-preset-lbl">Presets</span>
-              </div>
-
-              <div class="ps-cal-sliders">
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Punch Velocity Threshold</span>
-                    <span class="val" id="ps-cal-punch-val">0.56</span>
+              <div class="ps-settings-grid">
+                <div class="ps-cal-col">
+                  <div class="ps-tut-preview-box">
+                    <canvas class="ps-tut-canvas" id="ps-cal-canvas" width="280" height="176"></canvas>
+                    <div class="ps-tut-cam-overlay" id="ps-cal-cam-overlay">
+                      <p id="ps-cal-cam-msg">Enable your webcam to preview hand tracking.</p>
+                      <button class="ps-btn-primary" id="ps-cal-cam-start" type="button">Enable Camera</button>
+                    </div>
                   </div>
-                  <input type="range" id="ps-cal-punch" min="0.25" max="1.10" step="0.02" value="0.56" />
-                  <span class="ps-cal-slider-hint">Lower triggers punches easier when farther from the webcam. Higher ignores accidental sway.</span>
-                </label>
 
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Forward Depth Thrust</span>
-                    <span class="val" id="ps-cal-thrust-val">0.42</span>
+                  <div class="ps-cal-env-row">
+                    <div class="ps-cal-env-badge">
+                      <span class="ps-cal-env-lbl">Lighting</span>
+                      <span class="ps-cal-env-val" id="ps-cal-light-val">--</span>
+                    </div>
+                    <div class="ps-cal-env-badge">
+                      <span class="ps-cal-env-lbl">Distance</span>
+                      <span class="ps-cal-env-val" id="ps-cal-dist-val">--</span>
+                    </div>
                   </div>
-                  <input type="range" id="ps-cal-thrust" min="0.18" max="0.90" step="0.02" value="0.42" />
-                  <span class="ps-cal-slider-hint">Controls sensitivity for straight punches aimed directly at the camera lens.</span>
-                </label>
 
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Fist Detection Threshold</span>
-                    <span class="val" id="ps-cal-fist-val">1.07</span>
+                  <div class="ps-cal-live-box">
+                    <div class="ps-cal-meter-row">
+                      <div class="ps-cal-meter-head"><span>LEFT SPEED</span><strong id="ps-cal-lv-val">0.00</strong></div>
+                      <div class="ps-cal-meter-track"><div class="ps-cal-meter-fill" id="ps-cal-lv-fill"></div><div class="ps-cal-meter-marker" id="ps-cal-lv-mark"></div></div>
+                    </div>
+                    <div class="ps-cal-meter-row">
+                      <div class="ps-cal-meter-head"><span>RIGHT SPEED</span><strong id="ps-cal-rv-val">0.00</strong></div>
+                      <div class="ps-cal-meter-track"><div class="ps-cal-meter-fill right" id="ps-cal-rv-fill"></div><div class="ps-cal-meter-marker" id="ps-cal-rv-mark"></div></div>
+                    </div>
+                    <div class="ps-cal-meter-row">
+                      <div class="ps-cal-meter-head"><span>FIST CURL RATIO</span><strong id="ps-cal-curl-val">--</strong></div>
+                      <div class="ps-cal-meter-track"><div class="ps-cal-meter-fill curl" id="ps-cal-curl-fill"></div><div class="ps-cal-meter-marker" id="ps-cal-curl-mark"></div></div>
+                    </div>
                   </div>
-                  <input type="range" id="ps-cal-fist" min="0.85" max="1.35" step="0.01" value="1.07" />
-                  <span class="ps-cal-slider-hint">Higher accepts looser fists in dim lighting or motion blur. Lower requires a tighter curl.</span>
-                </label>
+                </div>
 
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Open Palm Block Threshold</span>
-                    <span class="val" id="ps-cal-palm-val">1.13</span>
+                <div class="ps-cal-controls-col">
+                  <div class="ps-cal-presets" id="ps-cal-presets">
+                    <span class="ps-cal-preset-lbl">Quick presets</span>
                   </div>
-                  <input type="range" id="ps-cal-palm" min="1.00" max="1.32" step="0.01" value="1.13" />
-                  <span class="ps-cal-slider-hint">Lower makes open-palm blocking activate sooner. Higher prevents false blocks.</span>
-                </label>
+
+                  <div class="ps-cal-sliders">
+                    <label class="ps-cal-slider-item">
+                      <div class="ps-cal-slider-head"><span>Punch speed threshold</span><span class="val" id="ps-cal-punch-val">0.56</span></div>
+                      <input type="range" id="ps-cal-punch" min="0.25" max="1.10" step="0.02" value="0.56" />
+                      <span class="ps-cal-slider-hint">Lower triggers punches more easily. Higher avoids accidental punches.</span>
+                    </label>
+
+                    <label class="ps-cal-slider-item">
+                      <div class="ps-cal-slider-head"><span>Forward punch threshold</span><span class="val" id="ps-cal-thrust-val">0.42</span></div>
+                      <input type="range" id="ps-cal-thrust" min="0.18" max="0.90" step="0.02" value="0.42" />
+                      <span class="ps-cal-slider-hint">Controls sensitivity for punches aimed toward the camera.</span>
+                    </label>
+
+                    <label class="ps-cal-slider-item">
+                      <div class="ps-cal-slider-head"><span>Fist detection</span><span class="val" id="ps-cal-fist-val">1.07</span></div>
+                      <input type="range" id="ps-cal-fist" min="0.85" max="1.35" step="0.01" value="1.07" />
+                      <span class="ps-cal-slider-hint">Adjust if a closed fist is not detected reliably.</span>
+                    </label>
+
+                    <label class="ps-cal-slider-item">
+                      <div class="ps-cal-slider-head"><span>Open-palm block detection</span><span class="val" id="ps-cal-palm-val">1.13</span></div>
+                      <input type="range" id="ps-cal-palm" min="1.00" max="1.32" step="0.01" value="1.13" />
+                      <span class="ps-cal-slider-hint">Adjust if open-palm blocks trigger too early or too late.</span>
+                    </label>
+                  </div>
+
+                  <div class="ps-input-providers-box">
+                    <div class="ps-cal-audio-head">
+                      <span class="ps-cal-preset-lbl" style="margin:0;">Other input devices</span>
+                      <button class="ps-cal-preset-btn" id="ps-cal-enable-gyro" type="button">Enable gyro</button>
+                    </div>
+                    <div class="ps-providers-list" id="ps-cal-providers-list"></div>
+                  </div>
+
+                  <div class="ps-cal-wizard" id="ps-cal-wizard">
+                    <div class="ps-cal-wizard-head">
+                      <span class="ps-cal-wizard-text" id="ps-cal-wizard-text">Auto-calibrate your hand shape and punch speed.</span>
+                      <button class="ps-btn-secondary" id="ps-cal-wizard-btn" type="button">Auto-calibrate</button>
+                    </div>
+                    <div class="ps-cal-wizard-track"><div class="ps-cal-wizard-fill" id="ps-cal-wizard-fill"></div></div>
+                  </div>
+                </div>
               </div>
             </div>
-
-            <div class="ps-cal-audio-box">
-              <div class="ps-cal-audio-head">
-                <span class="ps-cal-preset-lbl" style="margin:0;">Audio Mixer</span>
-                <button class="ps-btn-secondary" id="ps-cal-mute" style="padding:5px 12px;font-size:10px;">Audio On</button>
-              </div>
-              <div class="ps-cal-audio-grid">
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Sound Effects (SFX)</span>
-                    <span class="val" id="ps-cal-sfx-val">85%</span>
-                  </div>
-                  <input type="range" id="ps-cal-sfx" min="0" max="100" step="1" value="85" />
-                </label>
-                <label class="ps-cal-slider-item">
-                  <div class="ps-cal-slider-head">
-                    <span>Combat Ambiance</span>
-                    <span class="val" id="ps-cal-amb-val">45%</span>
-                  </div>
-                  <input type="range" id="ps-cal-amb" min="0" max="100" step="1" value="45" />
-                </label>
-              </div>
-            </div>
-
-            <div class="ps-input-providers-box">
-              <div class="ps-cal-audio-head">
-                <span class="ps-cal-preset-lbl" style="margin:0;">Universal Input Providers</span>
-                <button class="ps-cal-preset-btn" id="ps-cal-enable-gyro">Enable Gyro / IMU</button>
-              </div>
-              <div class="ps-providers-list" id="ps-cal-providers-list"></div>
-            </div>
-
-            <div class="ps-cal-wizard" id="ps-cal-wizard">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                <span class="ps-cal-wizard-text" id="ps-cal-wizard-text">Run Auto-Calibrate to measure your fist shape and punch speed automatically.</span>
-                <button class="ps-btn-secondary" id="ps-cal-wizard-btn" style="padding:6px 12px;font-size:10px;white-space:nowrap;">Auto-Calibrate</button>
-              </div>
-              <div class="ps-cal-wizard-track">
-                <div class="ps-cal-wizard-fill" id="ps-cal-wizard-fill"></div>
-              </div>
-            </div>
-          </div>
+          </details>
         </div>
 
         <div class="ps-settings-footer">
           <div class="ps-settings-group">
-            <button class="ps-btn-secondary" id="ps-cal-test-audio" style="padding:8px 14px;font-size:11px;">Test Sound</button>
-            <button class="ps-btn-secondary" id="ps-cal-reset" style="padding:8px 14px;font-size:11px;">Reset Defaults</button>
+            <button class="ps-btn-secondary" id="ps-cal-test-audio" type="button">Test sound</button>
+            <button class="ps-btn-secondary" id="ps-cal-reset" type="button">Reset defaults</button>
           </div>
-          <button class="ps-btn-primary" id="ps-cal-done" style="padding:9px 22px;font-size:12px;">Done</button>
+          <button class="ps-btn-primary" id="ps-cal-done" type="button">Done</button>
         </div>
-      </div>
-    `;
+      </div>`;
     this.root.appendChild(this.settingsEl);
+
+    this.settingsSensitivitySlider = this.settingsEl.querySelector('#ps-settings-sensitivity')!;
+    this.settingsSensitivityValueEl = this.settingsEl.querySelector('#ps-settings-sensitivity-value')!;
+    this.settingsCameraStatusEl = this.settingsEl.querySelector('#ps-settings-camera-status')!;
+    this.settingsSensitivitySlider.addEventListener('input', () => {
+      const value = parseFloat(this.settingsSensitivitySlider.value);
+      this.settingsSensitivityValueEl.textContent = `${value.toFixed(1)}x`;
+      this.callbacks.onSensitivityChange(value);
+    });
 
     this.calCanvasEl = this.settingsEl.querySelector('#ps-cal-canvas')!;
     this.calCamOverlayEl = this.settingsEl.querySelector('#ps-cal-cam-overlay')!;
@@ -1716,13 +1738,31 @@ export class GameHUD {
     if (!camActive) {
       this.calCamMsgEl.textContent =
         snap.cameraStatus === 'loading'
-          ? 'Loading MediaPipe hand tracking...'
+          ? 'Loading hand tracking...'
           : snap.cameraStatus === 'denied'
             ? 'Camera access denied. Allow webcam permission in your browser.'
             : snap.cameraStatus === 'unavailable'
               ? 'No webcam detected on this device.'
-              : 'Enable your webcam to tune punch velocity and fist curl live.';
+              : 'Enable your webcam to preview hand tracking.';
     }
+    this.settingsCameraStatusEl.textContent =
+      snap.cameraStatus === 'active'
+        ? 'Camera on'
+        : snap.cameraStatus === 'loading'
+          ? 'Starting camera…'
+          : snap.cameraStatus === 'denied'
+            ? 'Permission denied'
+            : snap.cameraStatus === 'unavailable'
+              ? 'No camera found'
+              : snap.cameraStatus === 'error'
+                ? 'Camera unavailable'
+                : 'Camera off';
+    this.settingsCameraStatusEl.classList.toggle('active', camActive);
+
+    if (document.activeElement !== this.settingsSensitivitySlider) {
+      this.settingsSensitivitySlider.value = String(snap.save.sensitivity);
+    }
+    this.settingsSensitivityValueEl.textContent = `${snap.save.sensitivity.toFixed(1)}x`;
 
     // Lighting diagnostic
     if (!camActive) {
@@ -2132,9 +2172,6 @@ export class GameHUD {
       this.renderTitleArenaStrip(snap);
       if (this.tutorialOpen) {
         this.renderTutorial();
-      }
-      if (this.settingsOpen) {
-        this.renderSettings();
       }
       return;
     }
