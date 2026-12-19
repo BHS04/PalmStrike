@@ -633,9 +633,6 @@ export class GameHUD {
     this.titleEl.querySelector('#ps-start-training')!.addEventListener('click', () => {
       this.callbacks.onStartTraining();
     });
-    this.titleEl.querySelector('#ps-start-versus')!.addEventListener('click', () => {
-      this.callbacks.onStartVersus(this.currentSelectedArena());
-    });
     this.titleEl.querySelector('#ps-open-settings')!.addEventListener('click', () => {
       this.openSettings();
     });
