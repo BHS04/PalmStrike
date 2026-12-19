@@ -75,13 +75,7 @@ import {
   grantDailyTrialRewards,
 } from './dailyTrial.ts';
 import { InputHub } from './input/inputHub.ts';
-import {
-  HardwareBridgeProvider,
-  KeyboardTouchProvider,
-  PhoneGyroProvider,
-  WebcamHandProvider,
-  WebXRControllerProvider,
-} from './input/providers.ts';
+import { WebcamHandProvider } from './input/providers.ts';
 import { MAX_ROOM_PLAYERS, MultiplayerManager, NetMessage } from './multiplayer.ts';
 import { GAME_PACKS, GamePackId } from './platform/gamePack.ts';
 import type { VrmAvatarController } from './vrmAvatar.ts';
@@ -162,10 +156,7 @@ class PalmStrikeScript extends xb.Script {
   private gamePack: GamePackId = 'hand_combat';
   private inputHub!: InputHub;
   private webcamProvider: WebcamHandProvider | null = null;
-  private keyTouchProvider!: KeyboardTouchProvider;
-  private gyroProvider!: PhoneGyroProvider;
-  private xrInputProvider!: WebXRControllerProvider;
-  private hwBridgeProvider!: HardwareBridgeProvider;
+  private pendingCameraAction: (() => void) | null = null;
   private p2CustomVrm: VrmAvatarController | null = null;
   private p2PinnedCustomVrm = false;
   private vrmStore = new VrmPersistenceStore();
@@ -292,7 +283,6 @@ class PalmStrikeScript extends xb.Script {
   private gestureLabel = 'Camera Off';
 
   // Held keys
-  private heldKeys = new Set<string>();
   private hudThrottle = 0;
 
   // Title-screen gesture tutorial & settings calibration state
@@ -312,7 +302,6 @@ class PalmStrikeScript extends xb.Script {
   private readonly _headTargetB = new THREE.Vector3();
 
   private onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
-  private onKeyUpBound = (e: KeyboardEvent) => this.handleKeyUp(e);
   private onBlurBound = () => this.handleBlur();
   private onPointerDownBound = () => this.sound?.unlock();
 
@@ -385,17 +374,9 @@ class PalmStrikeScript extends xb.Script {
     // Build initial arena & opponent
     this.loadArena(this.arenaId);
 
-    // Universal Input Hub starts without MediaPipe. The webcam provider is
-    // attached only when the player explicitly enables hand tracking.
+    // The webcam gesture provider is the only gameplay input source.
+    // It is attached after the player enables camera hand tracking.
     this.inputHub = new InputHub();
-    this.keyTouchProvider = new KeyboardTouchProvider();
-    this.gyroProvider = new PhoneGyroProvider();
-    this.xrInputProvider = new WebXRControllerProvider();
-    this.hwBridgeProvider = new HardwareBridgeProvider();
-    this.inputHub.register(this.keyTouchProvider);
-    this.inputHub.register(this.gyroProvider);
-    this.inputHub.register(this.xrInputProvider);
-    this.inputHub.register(this.hwBridgeProvider);
 
     // Authoritative multi-room server client (1v1, 4v4 Team Battle up to 8 players, Battle Royale, Spectators)
     this.authClient = new AuthoritativeRoomClient(
@@ -449,12 +430,6 @@ class PalmStrikeScript extends xb.Script {
       onStartDailyTrial: () => {
         this.sound.unlock();
         this.startDailyTrial();
-      },
-      onStartVersus: (id) => {
-        this.sound.unlock();
-        this.mode = 'versus';
-        if (id !== this.arenaId) this.loadArena(id);
-        this.startMatch(GamePhase.PLAYING);
       },
       onSelectDifficulty: (diff) => {
         this.sound.unlock();
@@ -544,20 +519,24 @@ class PalmStrikeScript extends xb.Script {
           this.sound.setAmbianceIntensity('calm');
           this.pushHud();
         } else if (this.phase === GamePhase.PAUSED) {
-          this.phase = GamePhase.PLAYING;
-          this.sound.setAmbianceIntensity(
-            this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
-          );
-          this.pushHud();
+          this.requestCameraThen(() => {
+            this.phase = GamePhase.PLAYING;
+            this.sound.setAmbianceIntensity(
+              this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
+            );
+            this.pushHud();
+          });
         }
       },
       onResume: () => {
         if (this.phase === GamePhase.PAUSED) {
-          this.phase = GamePhase.PLAYING;
-          this.sound.setAmbianceIntensity(
-            this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
-          );
-          this.pushHud();
+          this.requestCameraThen(() => {
+            this.phase = GamePhase.PLAYING;
+            this.sound.setAmbianceIntensity(
+              this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
+            );
+            this.pushHud();
+          });
         }
       },
       onReturnTitle: () => {
@@ -598,10 +577,6 @@ class PalmStrikeScript extends xb.Script {
           this.startMatch(GamePhase.PLAYING);
         }
       },
-      onAction: (move, pressed) => {
-        this.sound.unlock();
-        this.handleActionInput(move, pressed);
-      },
       onSensitivityChange: (val) => {
         this.save.sensitivity = val;
         this.gesture?.setSensitivity(val);
@@ -611,24 +586,6 @@ class PalmStrikeScript extends xb.Script {
         this.save.calibration = cal;
         this.gesture?.setCalibration(cal);
         persistSave(this.save);
-      },
-      onToggleInputProvider: (id, enabled) => {
-        if (id === 'webcam' && !this.webcamProvider && enabled) {
-          void this.ensureGestureEngine()
-            .then(() => this.inputHub.setProviderEnabled(id, enabled))
-            .catch(() => this.triggerCallout('HAND AI LOAD FAILED'));
-          return;
-        }
-        this.inputHub.setProviderEnabled(id, enabled);
-        this.pushHud();
-      },
-      onEnableGyro: () => {
-        void this.gyroProvider.requestEnable().then((ok) => {
-          if (ok) {
-            this.triggerCallout('GYRO IMU ACTIVE');
-          }
-          this.pushHud();
-        });
       },
       onToggleExplore: () => {
         this.sound.unlock();
@@ -649,10 +606,6 @@ class PalmStrikeScript extends xb.Script {
         this.tutPreviewMove = MoveType.NONE;
         this.tutPreviewTimer = 0;
         this.pushHud();
-      },
-      onTutorialPracticeMove: (move) => {
-        this.sound.unlock();
-        this.playTutorialPreview(move);
       },
       onTutorialStepComplete: (move) => {
         this.sound.unlock();
@@ -784,15 +737,17 @@ class PalmStrikeScript extends xb.Script {
       },
       onStartOnlineMatch: () => {
         this.sound.unlock();
-        this.mode = 'online';
-        this.net.send({
-          type: 'player_meta',
-          name: this.net.localName || this.save.fighterProfile.name || 'Host',
-          styleId: this.styleId,
-          arenaId: this.arenaId,
+        this.requestCameraThen(() => {
+          this.mode = 'online';
+          this.net.send({
+            type: 'player_meta',
+            name: this.net.localName || this.save.fighterProfile.name || 'Host',
+            styleId: this.styleId,
+            arenaId: this.arenaId,
+          });
+          this.net.send({ type: 'start_match' });
+          this.startMatch(GamePhase.PLAYING);
         });
-        this.net.send({ type: 'start_match' });
-        this.startMatch(GamePhase.PLAYING);
       },
       onRotateOnlineChallenger: () => {
         this.net.rotateNextChallenger();
@@ -809,18 +764,20 @@ class PalmStrikeScript extends xb.Script {
       },
       onServerCreateRoom: (mode, gamePack) => {
         this.sound.unlock();
-        this.gamePack = gamePack;
-        this.authClient.connectAndJoin({
-          action: 'create',
-          mode,
-          gamePack,
-          name: this.save.fighterProfile.name || 'Fighter',
-          styleId: this.styleId,
+        this.requestCameraThen(() => {
+          this.gamePack = gamePack;
+          this.authClient.connectAndJoin({
+            action: 'create',
+            mode,
+            gamePack,
+            name: this.save.fighterProfile.name || 'Fighter',
+            styleId: this.styleId,
+          });
         });
       },
       onServerJoinRoom: (roomCode, spectate) => {
         this.sound.unlock();
-        this.authClient.connectAndJoin({
+        const join = () => this.authClient.connectAndJoin({
           action: 'join',
           roomCode,
           mode: '4v4',
@@ -829,6 +786,8 @@ class PalmStrikeScript extends xb.Script {
           styleId: this.styleId,
           spectate,
         });
+        if (spectate) join();
+        else this.requestCameraThen(join);
       },
       onServerSwitchTeam: (team) => {
         this.authClient.switchTeam(team);
@@ -884,7 +843,6 @@ class PalmStrikeScript extends xb.Script {
     });
 
     window.addEventListener('keydown', this.onKeyDownBound);
-    window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('blur', this.onBlurBound);
     window.addEventListener('pointerdown', this.onPointerDownBound, { passive: true });
 
@@ -913,13 +871,6 @@ class PalmStrikeScript extends xb.Script {
   }
 
   // XR Pinch parity for desktop click or headset pinch
-  onSelectEnd() {
-    if (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING) {
-      this.sound.unlock();
-      this.queuePlayerAttack(Math.random() < 0.5 ? MoveType.LEFT_PUNCH : MoveType.RIGHT_PUNCH);
-    }
-  }
-
   private loadArena(id: ArenaId): void {
     if (this.arena) {
       this.remove(this.arena.group);
@@ -1007,6 +958,23 @@ class PalmStrikeScript extends xb.Script {
             this.cameraStatus = status;
             this.gestureLabel = label;
             if (status !== 'active') this.handTrails?.clear();
+            if (status === 'active' && this.pendingCameraAction) {
+              const pending = this.pendingCameraAction;
+              this.pendingCameraAction = null;
+              pending();
+            } else if (status === 'denied' || status === 'unavailable' || status === 'error') {
+              this.pendingCameraAction = null;
+              this.triggerCallout('CAMERA ACCESS REQUIRED');
+            }
+            if (
+              status !== 'active' &&
+              status !== 'loading' &&
+              (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING || this.phase === GamePhase.EXPLORE)
+            ) {
+              this.phase = GamePhase.PAUSED;
+              this.sound.setAmbianceIntensity('calm');
+              this.triggerCallout('CAMERA REQUIRED TO PLAY');
+            }
             this.pushHud();
           },
           (left, right, move) => {
@@ -1046,6 +1014,17 @@ class PalmStrikeScript extends xb.Script {
     return loading;
   }
 
+  private requestCameraThen(action: () => void): void {
+    if (this.cameraStatus === 'active') {
+      action();
+      return;
+    }
+    this.pendingCameraAction = action;
+    this.triggerCallout('ENABLE CAMERA TO PLAY');
+    this.pushHud();
+    if (this.cameraStatus !== 'loading') void this.toggleCamera();
+  }
+
   private async toggleCamera(): Promise<void> {
     // Ignore repeated taps while the camera module or camera itself is starting.
     if (this.gestureLoadPromise || this.cameraStatus === 'loading') return;
@@ -1058,6 +1037,7 @@ class PalmStrikeScript extends xb.Script {
       const engine = await this.ensureGestureEngine();
       await engine.toggle();
     } catch {
+      this.pendingCameraAction = null;
       this.cameraStatus = 'error';
       this.gestureLabel = 'Hand AI failed to load';
       this.triggerCallout('HAND AI LOAD FAILED');
@@ -1259,12 +1239,15 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private startMatch(targetPhase: GamePhase): void {
+    if (this.cameraStatus !== 'active') {
+      this.requestCameraThen(() => this.startMatch(targetPhase));
+      return;
+    }
     if (this.mode !== 'server_arena') {
       this.clearRemoteRigs();
       this.enemyRig.root.visible = true;
       this.playerRig.root.visible = true;
     }
-    this.keyTouchProvider?.setAllowArrows(this.mode !== 'versus');
     this.phase = targetPhase;
     this.roundNumber = 1;
     this.playerRounds = 0;
@@ -1352,52 +1335,19 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (e.repeat && (e.code === 'Space' || e.code === 'Enter')) return;
     const code = e.code;
-    this.heldKeys.add(code);
-    this.keyTouchProvider?.setKeyState(code, true);
 
     if (this.settingsOpen || this.studioOpen) {
-      if (code === 'Escape' && this.settingsOpen) {
-        this.hud.closeSettings();
-      }
+      if (code === 'Escape' && this.settingsOpen) this.hud.closeSettings();
       return;
     }
 
-    if (this.phase === GamePhase.TITLE) {
-      if (this.tutorialOpen) {
-        if (code === 'Escape') {
-          this.hud.closeTutorial();
-          return;
-        }
-        this.sound.unlock();
-        if (code === 'KeyJ') {
-          this.playTutorialPreview(MoveType.LEFT_PUNCH);
-          this.hud.notifyTutorialMove(MoveType.LEFT_PUNCH);
-        } else if (code === 'KeyK') {
-          this.playTutorialPreview(MoveType.RIGHT_PUNCH);
-          this.hud.notifyTutorialMove(MoveType.RIGHT_PUNCH);
-        } else if (code === 'KeyL') {
-          this.playTutorialPreview(MoveType.BLOCK);
-          this.hud.notifyTutorialMove(MoveType.BLOCK);
-        } else if (code === 'KeyG') {
-          this.playTutorialPreview(MoveType.STRONG_GUARD);
-          this.hud.notifyTutorialMove(MoveType.STRONG_GUARD);
-        } else if (code === 'Space') {
-          e.preventDefault();
-          this.playTutorialPreview(MoveType.SPECIAL);
-          this.hud.notifyTutorialMove(MoveType.SPECIAL);
-        }
-        return;
-      }
-      if (code === 'Enter' || code === 'Space') {
-        e.preventDefault();
-        this.sound.unlock();
-        this.startMatch(GamePhase.PLAYING);
-      }
+    if (this.phase === GamePhase.TITLE && this.tutorialOpen && code === 'Escape') {
+      this.hud.closeTutorial();
       return;
     }
 
+    // Keyboard shortcuts only navigate the replay and pause UI; they never control a fighter.
     if (this.phase === GamePhase.REPLAY) {
       if (code === 'Escape') {
         this.exitReplayPlayback();
@@ -1436,88 +1386,31 @@ class PalmStrikeScript extends xb.Script {
       return;
     }
 
-    if (code === 'Escape') {
-      if (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING || this.phase === GamePhase.EXPLORE) {
-        this.phase = GamePhase.PAUSED;
-        this.pushHud();
-      } else if (this.phase === GamePhase.PAUSED) {
+    if (code !== 'Escape') return;
+    if (
+      this.phase === GamePhase.PLAYING ||
+      this.phase === GamePhase.TRAINING ||
+      this.phase === GamePhase.EXPLORE
+    ) {
+      this.phase = GamePhase.PAUSED;
+      this.sound.setAmbianceIntensity('calm');
+      this.pushHud();
+    } else if (this.phase === GamePhase.PAUSED) {
+      this.requestCameraThen(() => {
         this.phase = GamePhase.PLAYING;
+        this.sound.setAmbianceIntensity(
+          this.arenaId === ArenaId.DARK_ARENA && this.ai.getPhase() === 2 ? 'boss' : 'combat',
+        );
         this.pushHud();
-      }
-      return;
+      });
     }
-
-    if (this.phase !== GamePhase.PLAYING && this.phase !== GamePhase.TRAINING && this.phase !== GamePhase.EXPLORE) {
-      return;
-    }
-
-    this.sound.unlock();
-
-    // Player 1 actions routed through Universal InputHub -> KeyboardTouchProvider
-    if (code === 'KeyJ') {
-      this.keyTouchProvider.pushAction(MoveType.LEFT_PUNCH, true);
-    } else if (code === 'KeyK') {
-      this.keyTouchProvider.pushAction(MoveType.RIGHT_PUNCH, true);
-    } else if (code === 'KeyH') {
-      this.keyTouchProvider.pushAction(MoveType.HEAVY_STRIKE, true);
-    } else if (code === 'KeyQ') {
-      this.keyTouchProvider.pushAction(MoveType.DODGE_LEFT, true);
-    } else if (code === 'KeyE') {
-      this.keyTouchProvider.pushAction(MoveType.DODGE_RIGHT, true);
-    } else if (code === 'Space') {
-      e.preventDefault();
-      this.keyTouchProvider.pushAction(MoveType.SPECIAL, true);
-    }
-
-    // Player 2 local keyboard versus controls
-    if (this.mode === 'versus' && this.phase === GamePhase.PLAYING) {
-      if (code === 'KeyU' || code === 'Numpad1') {
-        this.queueP2Attack(MoveType.LEFT_PUNCH);
-      } else if (code === 'KeyI' || code === 'Numpad2') {
-        this.queueP2Attack(MoveType.RIGHT_PUNCH);
-      } else if (code === 'KeyO' || code === 'Numpad3') {
-        this.queueP2Attack(MoveType.HEAVY_STRIKE);
-      } else if (code === 'Comma') {
-        this.queueP2Attack(MoveType.DODGE_LEFT);
-      } else if (code === 'Period') {
-        this.queueP2Attack(MoveType.DODGE_RIGHT);
-      } else if (code === 'KeyP' || code === 'Numpad4') {
-        if (!this.enemyHeldBlock) {
-          this.sound.playGuardRaise(false);
-          this.p2ParryTimer = PARRY_WINDOW_SEC;
-        }
-        this.enemyHeldBlock = true;
-      } else if (code === 'Semicolon' || code === 'Numpad5') {
-        if (!this.enemyHeldStrongGuard) {
-          this.sound.playGuardRaise(true);
-          this.p2ParryTimer = PARRY_WINDOW_SEC;
-        }
-        this.enemyHeldStrongGuard = true;
-      } else if (code === 'Enter') {
-        e.preventDefault();
-        this.queueP2Attack(MoveType.SPECIAL);
-      }
-    }
-  }
-
-  private handleKeyUp(e: KeyboardEvent): void {
-    this.heldKeys.delete(e.code);
-    this.keyTouchProvider?.setKeyState(e.code, false);
-    if (e.code === 'KeyP' || e.code === 'Numpad4') this.enemyHeldBlock = false;
-    if (e.code === 'Semicolon' || e.code === 'Numpad5') this.enemyHeldStrongGuard = false;
   }
 
   private handleBlur(): void {
-    this.heldKeys.clear();
-    this.keyTouchProvider?.clearKeys();
     this.playerHeldBlock = false;
     this.playerHeldStrongGuard = false;
     this.enemyHeldBlock = false;
     this.enemyHeldStrongGuard = false;
-  }
-
-  private handleActionInput(move: MoveType, pressed: boolean): void {
-    this.keyTouchProvider?.pushAction(move, pressed);
   }
 
   private playTutorialPreview(move: MoveType): void {
@@ -2817,7 +2710,7 @@ class PalmStrikeScript extends xb.Script {
   private handleServerRoomSnapshot(srv: AuthRoomSnapshot): void {
     this.gamePack = srv.gamePack;
     if (srv.connected && srv.phase === 'fighting') {
-      if (this.mode !== 'server_arena' || this.phase !== GamePhase.PLAYING) {
+      if (this.mode !== 'server_arena') {
         this.mode = 'server_arena';
         this.phase = GamePhase.PLAYING;
         this.roundNumber = 1;
@@ -3343,10 +3236,6 @@ class PalmStrikeScript extends xb.Script {
       if (this.bufferedTimer <= 0) this.bufferedMove = MoveType.NONE;
     }
 
-    // Poll Universal InputHub (aggregates Webcam, Keyboard/Touch, Phone Gyro, XR Controllers, Hardware Bridge)
-    this.keyTouchProvider?.setAllowArrows(this.mode !== 'versus');
-    const inputState = this.inputHub.poll(dt, nowMs);
-
     if (inputState.guardHeld && !this.playerHeldBlock) {
       this.sound.playGuardRaise(false);
       this.p1ParryTimer = PARRY_WINDOW_SEC;
@@ -3471,18 +3360,6 @@ class PalmStrikeScript extends xb.Script {
     this.p2MoveSpd = 0;
     if (this.mode === 'versus' || this.mode === 'online') {
       this.enemyTelegraphKind = 'none';
-      let p2Forward = 0;
-      let p2Strafe = 0;
-      if (this.mode === 'versus') {
-        if (this.heldKeys.has('ArrowUp')) p2Forward += 1;
-        if (this.heldKeys.has('ArrowDown')) p2Forward -= 1;
-        if (this.heldKeys.has('ArrowLeft')) p2Strafe += 1;
-        if (this.heldKeys.has('ArrowRight')) p2Strafe -= 1;
-        const p2Speed = this.enemyMove !== MoveType.NONE || this.enemyHeldBlock || this.enemyHeldStrongGuard ? 0.6 : 2.9;
-        this.enemyPos.addScaledVector(toEnemy, -p2Forward * p2Speed * dt);
-        this.enemyPos.addScaledVector(rightVec, -p2Strafe * p2Speed * 0.85 * dt);
-        if (this.enemyPos.length() > ringMax) this.enemyPos.setLength(ringMax);
-      }
 
       if (this.p2ParryAnimTimer > 0) {
         this.p2AnimState = 'parry';
@@ -3518,10 +3395,9 @@ class PalmStrikeScript extends xb.Script {
         this.p2AnimState = 'block';
         this.p2AnimP = 1;
       } else {
-        const mag = Math.hypot(p2Forward, p2Strafe);
-        this.p2AnimState = mag > 0.1 ? 'walk' : 'idle';
+        this.p2AnimState = 'idle';
         this.p2AnimP = 0;
-        this.p2MoveSpd = mag;
+        this.p2MoveSpd = 0;
       }
       this.enemyRig.setMoveState(this.p2AnimState, this.p2AnimP, this.p2MoveSpd);
       this.enemyRig.setChiAura(this.enemyChi / MAX_CHI);
@@ -4007,7 +3883,6 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private updatePlayerExploration(dt: number): void {
-    this.keyTouchProvider?.setAllowArrows(true);
     const input = this.inputHub.poll(dt, performance.now());
     const f = input.moveZ;
     const s = input.moveX;
@@ -4340,7 +4215,6 @@ class PalmStrikeScript extends xb.Script {
 
   dispose() {
     window.removeEventListener('keydown', this.onKeyDownBound);
-    window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('blur', this.onBlurBound);
     window.removeEventListener('pointerdown', this.onPointerDownBound);
     this.inputHub?.dispose();
