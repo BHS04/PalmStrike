@@ -29,6 +29,7 @@ import { HandFingertipTrails } from './handTrails.ts';
 import { GameHUD } from './hud.ts';
 import { CombatParticles } from './particles.ts';
 import { PackVfxEngine } from './packVfx.ts';
+import { configureOptimizedRenderer, configureOptimizedShadowLight } from './game/renderer.ts';
 import {
   applyUnlocks,
   clampFighterProfile,
@@ -324,11 +325,11 @@ class PalmStrikeScript extends xb.Script {
     const renderer = xb.core.renderer;
     let maxAniso = 4;
     if (renderer instanceof THREE.WebGLRenderer) {
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.08;
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      configureOptimizedRenderer(renderer, {
+        shadowMapResolution: 1024,
+        maxPixelRatio: 1.5,
+        toneMappingExposure: 1.08,
+      });
 
       const pmrem = new THREE.PMREMGenerator(renderer);
       const roomEnv = new RoomEnvironment();
@@ -347,17 +348,7 @@ class PalmStrikeScript extends xb.Script {
 
     this.keyLight = new THREE.DirectionalLight(0xffdfab, 2.6);
     this.keyLight.position.set(7, 13, 8);
-    this.keyLight.castShadow = true;
-    this.keyLight.shadow.mapSize.set(1024, 1024);
-    this.keyLight.shadow.camera.near = 1;
-    this.keyLight.shadow.camera.far = 36;
-    const d = 10;
-    this.keyLight.shadow.camera.left = -d;
-    this.keyLight.shadow.camera.right = d;
-    this.keyLight.shadow.camera.top = d;
-    this.keyLight.shadow.camera.bottom = -d;
-    this.keyLight.shadow.bias = -0.0005;
-    this.keyLight.shadow.normalBias = 0.025;
+    configureOptimizedShadowLight(this.keyLight, 1024);
     this.add(this.keyLight);
 
     this.rimLight = new THREE.DirectionalLight(0xaad0ff, 0.85);
