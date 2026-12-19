@@ -142,8 +142,8 @@ export class WebcamHandProvider implements InputProvider {
     const actions = this.queuedActions.splice(0, this.queuedActions.length);
     return {
       timestamp: nowMs,
-      moveX: 0,
-      moveZ: 0,
+      moveX: snap.moveX,
+      moveZ: snap.moveZ,
       aimYaw: 0,
       leftIntensity: snap.leftPower,
       rightIntensity: snap.rightPower,

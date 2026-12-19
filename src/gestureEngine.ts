@@ -59,6 +59,8 @@ export class GestureEngine {
   private lastSnapshot: GestureSnapshot = {
     move: MoveType.NONE,
     label: 'Camera Off',
+    moveX: 0,
+    moveZ: 0,
     leftSpeed: 0,
     rightSpeed: 0,
     leftPower: 0,
@@ -274,6 +276,8 @@ export class GestureEngine {
     this.lastSnapshot = {
       move: MoveType.NONE,
       label: 'Camera Off',
+      moveX: 0,
+      moveZ: 0,
       leftSpeed: 0,
       rightSpeed: 0,
       leftPower: 0,
@@ -528,6 +532,25 @@ export class GestureEngine {
       leftLm[9].y < 0.85 &&
       rightLm[9].y < 0.85;
 
+    // Hold both open palms apart to move. Shift the pair left/right and up/down
+    // inside the camera frame; the center area is a neutral dead zone.
+    const bothPalms = !!leftLm && !!rightLm && leftOpen && rightOpen;
+    const palmCenterX = leftLm && rightLm && leftOpen && rightOpen
+      ? ((1 - leftLm[9].x) + (1 - rightLm[9].x)) * 0.5
+      : 0.5;
+    const palmCenterY = leftLm && rightLm && leftOpen && rightOpen
+      ? (leftLm[9].y + rightLm[9].y) * 0.5
+      : 0.56;
+    const toMovementAxis = (offset: number): number => {
+      const deadzone = 0.1;
+      const magnitude = Math.abs(offset);
+      return magnitude <= deadzone
+        ? 0
+        : Math.sign(offset) * Math.min(1, (magnitude - deadzone) / 0.28);
+    };
+    const moveX = bothPalms && !handsClose ? toMovementAxis(palmCenterX - 0.5) : 0;
+    const moveZ = bothPalms && !handsClose ? toMovementAxis(0.56 - palmCenterY) : 0;
+
     const leftCanPunch =
       !!leftLm && ((leftFist && leftPower >= 1.0) || (leftPose === 'neutral' && leftPower >= 1.45));
     const rightCanPunch =
@@ -571,6 +594,9 @@ export class GestureEngine {
       this.lastPunchTime = now;
       this.holdLabel = 'Right Punch!';
       this.holdLabelUntil = now + 420;
+    } else if (bothPalms) {
+      // Two separated open palms are reserved for movement, not blocking.
+      label = Math.hypot(moveX, moveZ) > 0.12 ? 'Move' : 'Open Palms';
     } else if (
       (leftOpen && !!leftLm && leftLm[9].y < 0.86) ||
       (rightOpen && !!rightLm && rightLm[9].y < 0.86)
@@ -587,6 +613,8 @@ export class GestureEngine {
     this.lastSnapshot = {
       move,
       label: displayLabel,
+      moveX,
+      moveZ,
       leftSpeed,
       rightSpeed,
       leftPower,

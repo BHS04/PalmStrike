@@ -5,10 +5,18 @@ export default defineConfig({
     hmr: false,
   },
   build: {
-    chunkSizeWarningLimit: 8500,
+    chunkSizeWarningLimit: 1000,
     rolldownOptions: {
       output: {
-        codeSplitting: false,
+        codeSplitting: {
+        groups: [
+          {
+            name: 'engine-vendor',
+            test: /node_modules[\\/](?:three|xrblocks|three-mesh-bvh|three-pathfinding)(?:[\\/]|$)/,
+            priority: 10,
+          },
+        ],
+      },
       },
     },
   },
