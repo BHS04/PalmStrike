@@ -457,19 +457,58 @@ export class RoomHub extends DurableObject {
       if (row && typeof row.data === "string") {
         try {
           this.room = restoreRoom(JSON.parse(row.data));
-          // Standard WebSockets close if a Worker instance is evicted. Reopen the room
-          // as a clean lobby rather than leaving disconnected fighters occupying slots.
-          this.room.phase = "lobby";
-          this.room.hostId = "";
-          this.room.fighters.clear();
-          this.room.clients.clear();
-          this.room.events = [];
-          this.room.winnerText = "";
+          // Hibernatable WebSockets are reattached from their serialized connection
+          // metadata after the object wakes; restoreLiveConnections rebuilds the Map.
         } catch {
           this.room = null;
         }
       }
     });
+  }
+
+  async restoreLiveConnections(preserved = null) {
+    if (!this.room) return;
+    const live = new Map();
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const attachment = ws.deserializeAttachment();
+        if (!attachment || typeof attachment.id !== "string") continue;
+        live.set(attachment.id, {
+          ...attachment,
+          ws,
+          spectator: attachment.spectator === true,
+          messageWindowStartedAt: Number(attachment.messageWindowStartedAt) || Date.now(),
+          messageCount: Number(attachment.messageCount) || 0,
+        });
+      } catch {
+        // Ignore sockets without a valid PalmStrike attachment.
+      }
+    }
+    if (preserved && typeof preserved.id === "string" && !live.has(preserved.id)) {
+      live.set(preserved.id, { ...preserved });
+    }
+
+    const previous = this.room.clients || new Map();
+    for (const id of previous.keys()) {
+      if (!live.has(id)) this.room.fighters.delete(id);
+    }
+    this.room.clients = live;
+
+    if (live.size === 0) {
+      const code = this.room.code;
+      this.room = null;
+      await this.persistRoom();
+      await this.removeFromDirectory(code);
+      return;
+    }
+
+    if (!this.room.clients.has(this.room.hostId)) {
+      const nextPlayer = Array.from(live.values()).find((client) => !client.spectator);
+      this.room.hostId = nextPlayer?.id || Array.from(live.keys())[0] || "";
+    }
+    if (this.room.phase === "fighting" && this.tickTimer === null) {
+      this.startSimulation();
+    }
   }
 
   async fetch(request) {
@@ -479,6 +518,8 @@ export class RoomHub extends DurableObject {
     if (url.pathname !== "/ws/arena" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return json({ error: "Not found" }, 404);
     }
+    await this.restoreLiveConnections();
+
     const action = url.searchParams.get("action");
     const requestedCode = (url.searchParams.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
     const mode = validMode(url.searchParams.get("mode")) ? url.searchParams.get("mode") : "4v4";
@@ -488,36 +529,26 @@ export class RoomHub extends DurableObject {
     const playerId = safePlayerId(url.searchParams.get("playerId"));
     const spectate = url.searchParams.get("spectate") === "1";
 
+    if (action !== "create" && action !== "join") {
+      return json({ error: "Invalid room action." }, 400);
+    }
+    if (!/^[A-Z0-9]{6}$/.test(requestedCode)) {
+      return json({ error: "Enter a valid six-character room code." }, 400);
+    }
+
+    const code = requestedCode;
+    if (action === "create") {
+      if (this.room && this.room.clients.size > 0) {
+        return json({ error: "Room code collision. Please create the room again." }, 409);
+      }
+      this.room = makeRoom(code, mode, gamePack, "");
+    } else if (!this.room || this.room.code !== code) {
+      return json({ error: "Room " + (code || "?") + " not found." }, 404);
+    }
+
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    server.accept();
-
-    if (action !== "create" && action !== "join") {
-      server.send(JSON.stringify({ type: "error", message: "Invalid room action." }));
-      server.close(1008, "Invalid room action");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    if (action === "join" && !/^[A-Z0-9]{6}$/.test(requestedCode)) {
-      server.send(JSON.stringify({ type: "error", message: "Enter a valid six-character room code." }));
-      server.close(1008, "Invalid room code");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
-    const code = action === "create" ? requestedCode : requestedCode;
-    if (action === "create") {
-      if (this.room && this.room.clients.size > 0) {
-        server.send(JSON.stringify({ type: "error", message: "Room code collision. Please create the room again." }));
-        server.close(1013, "Room code collision");
-        return new Response(null, { status: 101, webSocket: client });
-      }
-      this.room = makeRoom(code, mode, gamePack, "");
-    } else if (!this.room) {
-      server.send(JSON.stringify({ type: "error", message: "Room " + (code || "?") + " not found." }));
-      server.close(1008, "Room not found");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
     const conn = {
       id: "p_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
       ws: server,
@@ -531,6 +562,16 @@ export class RoomHub extends DurableObject {
     const room = this.room;
     const full = room.fighters.size >= maxFighters(room.mode);
     conn.spectator = spectate || full || room.phase === "fighting";
+    server.serializeAttachment({
+      id: conn.id,
+      playerId: conn.playerId,
+      name: conn.name,
+      styleId: conn.styleId,
+      spectator: conn.spectator,
+      messageWindowStartedAt: conn.messageWindowStartedAt,
+      messageCount: conn.messageCount,
+    });
+    this.ctx.acceptWebSocket(server);
     room.clients.set(conn.id, conn);
 
     let team = "spectator";
@@ -542,19 +583,61 @@ export class RoomHub extends DurableObject {
     }
     if (!room.hostId) room.hostId = conn.id;
 
-    server.addEventListener("message", (event) => {
-      const raw = typeof event.data === "string" ? event.data :
-        event.data instanceof ArrayBuffer ? new TextDecoder().decode(event.data) : "";
-      void this.handleMessage(conn, raw);
-    });
-    server.addEventListener("close", () => { void this.detachClient(conn); });
-    server.addEventListener("error", () => { void this.detachClient(conn); });
-
     server.send(JSON.stringify({ type: "joined", selfId: conn.id, roomCode: room.code, team }));
     broadcastRoom(room);
     await this.persistRoom();
     await this.updateDirectory();
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, message) {
+    await this.ready;
+    await this.restoreLiveConnections();
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment();
+    } catch {
+      return;
+    }
+    const conn = attachment && this.room?.clients.get(attachment.id);
+    if (!conn) return;
+    const raw = typeof message === "string"
+      ? message
+      : message instanceof ArrayBuffer
+        ? new TextDecoder().decode(message)
+        : "";
+    await this.handleMessage(conn, raw);
+    try {
+      ws.serializeAttachment({
+        id: conn.id,
+        playerId: conn.playerId,
+        name: conn.name,
+        styleId: conn.styleId,
+        spectator: conn.spectator,
+        messageWindowStartedAt: conn.messageWindowStartedAt,
+        messageCount: conn.messageCount,
+      });
+    } catch {
+      // A closing socket no longer needs its attachment refreshed.
+    }
+  }
+
+  async webSocketClose(ws, code, reason, wasClean) {
+    await this.ready;
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment();
+    } catch {
+      return;
+    }
+    await this.restoreLiveConnections(attachment);
+    const conn = attachment && this.room?.clients.get(attachment.id);
+    if (conn) await this.detachClient(conn);
+  }
+
+  async webSocketError(ws, error) {
+    console.error("PalmStrike room socket error", error);
+    await this.webSocketClose(ws, 1011, "WebSocket error", false);
   }
 
   async directoryFetch(request, url) {
@@ -778,6 +861,19 @@ export class RoomHub extends DurableObject {
         fighter.moveDur = spec.dur / pack.speed;
         fighter.hitDone = false;
         if (action === "dodge_left" || action === "dodge_right") fighter.dodgeTimer = 0.34;
+      }
+      try {
+        conn.ws.serializeAttachment({
+          id: conn.id,
+          playerId: conn.playerId,
+          name: conn.name,
+          styleId: conn.styleId,
+          spectator: conn.spectator,
+          messageWindowStartedAt: conn.messageWindowStartedAt,
+          messageCount: conn.messageCount,
+        });
+      } catch {
+        // Socket may have closed while the input was being processed.
       }
     }
   }
