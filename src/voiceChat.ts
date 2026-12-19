@@ -56,7 +56,7 @@ export class RoomVoiceChat {
   private closed = false;
   private subscribedPublishers = new Set<string>();
   private remoteAudio = new Map<string, HTMLAudioElement>();
-  private trackOwnersByMid = new Map<string, string>();
+  private trackOwnersByMid = new Map<string, { publisherSessionId: string; name: string }>();
   private state: VoiceChatState = {
     status: 'off',
     joined: false,
@@ -172,7 +172,7 @@ export class RoomVoiceChat {
       void this.syncParticipants();
       this.schedulePoll();
     } catch (error) {
-      await this.cleanup(false);
+      await this.cleanup(true);
       const message = error instanceof Error ? error.message : 'Could not join voice chat.';
       this.setState({
         status: 'error',
@@ -272,7 +272,10 @@ export class RoomVoiceChat {
       const owner = members.find((member) =>
         member.publisherSessionId === track.sessionId
       );
-      this.trackOwnersByMid.set(track.mid, owner?.name ?? 'Opponent');
+      this.trackOwnersByMid.set(track.mid, {
+        publisherSessionId: track.sessionId,
+        name: owner?.name ?? 'Opponent',
+      });
     }
 
     const description = response.sessionDescription as RTCSessionDescriptionInit | undefined;
@@ -299,7 +302,7 @@ export class RoomVoiceChat {
     if (this.closed) return;
     const mid = event.transceiver.mid;
     const owner = mid ? this.trackOwnersByMid.get(mid) : undefined;
-    const key = owner || (mid ? 'voice-' + mid : 'voice-' + crypto.randomUUID());
+    const key = owner?.publisherSessionId || (mid ? 'voice-' + mid : 'voice-' + crypto.randomUUID());
     const existing = this.remoteAudio.get(key);
     if (existing) {
       existing.srcObject = new MediaStream([event.track]);
@@ -310,7 +313,7 @@ export class RoomVoiceChat {
     audio.autoplay = true;
     audio.playsInline = true;
     audio.preload = 'none';
-    audio.setAttribute('aria-label', 'Voice from ' + key);
+    audio.setAttribute('aria-label', 'Voice from ' + (owner?.name ?? 'Opponent'));
     audio.srcObject = new MediaStream([event.track]);
     document.body.appendChild(audio);
     this.remoteAudio.set(key, audio);
