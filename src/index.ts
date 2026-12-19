@@ -2712,7 +2712,8 @@ class PalmStrikeScript extends xb.Script {
     if (srv.connected && srv.phase === 'fighting') {
       if (this.mode !== 'server_arena') {
         this.mode = 'server_arena';
-        this.phase = GamePhase.PLAYING;
+        const spectating = srv.selfTeam === 'spectator';
+        this.phase = spectating || this.cameraStatus === 'active' ? GamePhase.PLAYING : GamePhase.PAUSED;
         this.roundNumber = 1;
         this.playerRounds = 0;
         this.enemyRounds = 0;
@@ -2723,15 +2724,19 @@ class PalmStrikeScript extends xb.Script {
         this.roundBanner = '';
         this.enemyRig.root.visible = false;
         this.playerRig.root.visible = srv.selfTeam !== 'spectator';
-        this.sound.setAmbianceIntensity('combat');
+        this.sound.setAmbianceIntensity(this.phase === GamePhase.PLAYING ? 'combat' : 'calm');
         this.sound.playGong(true);
-        this.triggerCallout(`${srv.mode.toUpperCase()} · ${GAME_PACKS[srv.gamePack]?.badge ?? 'FIGHT'}!`);
+        this.triggerCallout(
+          this.phase === GamePhase.PLAYING
+            ? `${srv.mode.toUpperCase()} · ${GAME_PACKS[srv.gamePack]?.badge ?? 'FIGHT'}!`
+            : 'ENABLE CAMERA TO FIGHT',
+        );
       }
       this.roundTimer = srv.roundTimer;
     } else if (
       this.mode === 'server_arena' &&
       srv.phase === 'ended' &&
-      this.phase === GamePhase.PLAYING
+      (this.phase === GamePhase.PLAYING || this.phase === GamePhase.PAUSED)
     ) {
       const selfF = srv.fighters.find((f) => f.id === srv.selfId);
       let won = false;
