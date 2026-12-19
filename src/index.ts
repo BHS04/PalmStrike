@@ -515,6 +515,7 @@ class PalmStrikeScript extends xb.Script {
           this.phase === GamePhase.TRAINING ||
           this.phase === GamePhase.EXPLORE
         ) {
+          this.releaseNetworkInput();
           this.phase = GamePhase.PAUSED;
           this.sound.setAmbianceIntensity('calm');
           this.pushHud();
@@ -966,11 +967,15 @@ class PalmStrikeScript extends xb.Script {
               this.pendingCameraAction = null;
               this.triggerCallout('CAMERA ACCESS REQUIRED');
             }
+            const watchingServerRoom =
+              this.mode === 'server_arena' && this.authClient?.getSnapshot().selfTeam === 'spectator';
             if (
               status !== 'active' &&
               status !== 'loading' &&
+              !watchingServerRoom &&
               (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING || this.phase === GamePhase.EXPLORE)
             ) {
+              this.releaseNetworkInput();
               this.phase = GamePhase.PAUSED;
               this.sound.setAmbianceIntensity('calm');
               this.triggerCallout('CAMERA REQUIRED TO PLAY');
@@ -1392,6 +1397,7 @@ class PalmStrikeScript extends xb.Script {
       this.phase === GamePhase.TRAINING ||
       this.phase === GamePhase.EXPLORE
     ) {
+      this.releaseNetworkInput();
       this.phase = GamePhase.PAUSED;
       this.sound.setAmbianceIntensity('calm');
       this.pushHud();
@@ -1406,9 +1412,35 @@ class PalmStrikeScript extends xb.Script {
     }
   }
 
-  private handleBlur(): void {
+  private releaseNetworkInput(): void {
     this.playerHeldBlock = false;
     this.playerHeldStrongGuard = false;
+    if (this.mode === 'server_arena' && this.authClient?.isConnected()) {
+      this.authClient.sendInput({
+        moveX: 0,
+        moveZ: 0,
+        action: MoveType.NONE,
+        pressed: false,
+        blocking: false,
+        strongGuard: false,
+      });
+      this.prevSrvMoveX = 0;
+      this.prevSrvMoveZ = 0;
+      this.prevSrvGuard = false;
+      this.prevSrvStrongGuard = false;
+    } else if (this.mode === 'online' && this.net?.isConnected) {
+      this.net.send({
+        type: 'pose',
+        position: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
+        rotation: this.playerRig.root.rotation.y,
+        blocking: false,
+        strongGuard: false,
+      });
+    }
+  }
+
+  private handleBlur(): void {
+    this.releaseNetworkInput();
     this.enemyHeldBlock = false;
     this.enemyHeldStrongGuard = false;
   }
