@@ -437,60 +437,120 @@ export class GameHUD {
     this.titleEl.className = 'ps-title-screen';
     this.titleEl.innerHTML = `
       <div class="ps-title-top">
-        <div class="ps-title-badge">ON-DEVICE HAND AI &middot; ZERO API COST</div>
-        <div class="ps-title-badge" id="ps-title-stats">WINS 0 &middot; BEST 0</div>
-      </div>
-      <div class="ps-title-center">
-        ${LOGO_SVG}
-        <p class="ps-tagline">Face adaptive martial-arts opponents using your webcam hands or instant keyboard &amp; touch controls.</p>
-
-        <div class="ps-hero-cta-row">
-          <button class="ps-btn-primary ps-hero-play" id="ps-start-duel">Enter Arena</button>
-          <button class="ps-btn-secondary" id="ps-title-cam">Enable Camera</button>
+        <div class="ps-brand-lockup" aria-label="PalmStrike">
+          <span class="ps-brand-mark" aria-hidden="true">P</span>
+          <span class="ps-brand-type">
+            <strong>PALMSTRIKE</strong>
+            <small>THE GESTURE ARENA</small>
+          </span>
         </div>
-        <div class="ps-title-summary" id="ps-title-summary">HAND COMBAT &middot; BOXING &middot; TRAINING VILLAGE</div>
-
-        <div class="ps-title-hub">
-          <div class="ps-hub-tabs" role="tablist">
-            <button class="ps-hub-tab active" data-hub-tab="battle">Battle Modes</button>
-            <button class="ps-hub-tab" data-hub-tab="loadout">Loadout &amp; Packs</button>
-            <button class="ps-hub-tab" data-hub-tab="online">Online &amp; Vault</button>
-          </div>
-
-          <div class="ps-hub-pane" data-hub-pane="battle">
-            <div class="ps-hub-btn-row">
-              <button class="ps-btn-secondary" id="ps-start-arcade">Arcade Ladder</button>
-              <button class="ps-btn-secondary" id="ps-start-daily">Daily Trial</button>
-              <button class="ps-btn-secondary" id="ps-start-versus">2P Versus</button>
-              <button class="ps-btn-secondary" id="ps-start-training">Training Dojo</button>
-            </div>
-            <div class="ps-title-diff-row" id="ps-diff-row">
-              <span class="ps-diff-lbl">Difficulty</span>
-            </div>
-            <div class="ps-arena-strip" id="ps-arena-strip"></div>
-          </div>
-
-          <div class="ps-hub-pane hidden" data-hub-pane="loadout">
-            <div class="ps-pack-grid" id="ps-pack-grid"></div>
-            <div class="ps-hub-btn-row">
-              <button class="ps-btn-secondary" id="ps-open-roster">Fighter Roster</button>
-              <button class="ps-btn-secondary" id="ps-open-abilities">Ability Designer</button>
-              <button class="ps-btn-secondary" id="ps-open-vrm">VRM Studio</button>
-            </div>
-          </div>
-
-          <div class="ps-hub-pane hidden" data-hub-pane="online">
-            <div class="ps-hub-btn-row">
-              <button class="ps-btn-secondary" id="ps-open-online">Online Arena (1v1 / 4v4)</button>
-              <button class="ps-btn-secondary" id="ps-open-replays">Battle Replays</button>
-              <button class="ps-btn-secondary" id="ps-open-tutorial">Gesture Tutorial</button>
-              <button class="ps-btn-secondary" id="ps-open-settings">Settings &amp; Audio</button>
-            </div>
-            <p class="ps-hub-note">Host free WebRTC 1v1 duels or join 4v4 / Battle Royale server rooms, watch 5-camera cinematic battle replays, and tune webcam calibration.</p>
-          </div>
+        <div class="ps-title-top-right">
+          <div class="ps-title-badge"><span class="ps-status-dot"></span> CAMERA OPTIONAL</div>
+          <div class="ps-title-badge" id="ps-title-stats" aria-live="polite">WINS 0 &middot; BEST 0</div>
         </div>
       </div>
-      <p class="ps-control-hint">P1: J/K Strike &middot; H Heavy &middot; Q/E Slip &middot; L Block &middot; G Guard &middot; Space Special &nbsp;|&nbsp; P2 (Versus): U/I/O &middot; ,/. &middot; P/; &middot; Enter</p>
+
+      <main class="ps-title-center">
+        <section class="ps-title-hero" aria-labelledby="ps-title-heading">
+          <div class="ps-hero-kicker">
+            <span class="ps-kicker-line"></span>
+            <span>REAL-TIME GESTURE COMBAT</span>
+            <span class="ps-kicker-index">01 / ENTER THE ARENA</span>
+          </div>
+          <h1 class="ps-sr-only" id="ps-title-heading">PalmStrike: The Gesture Arena</h1>
+          ${LOGO_SVG}
+          <p class="ps-tagline">Your hands are the controller. Read your opponent, master your timing, and fight your way to the top.</p>
+
+          <div class="ps-hero-cta-row">
+            <button class="ps-btn-primary ps-hero-play" id="ps-start-duel" type="button">
+              <span class="ps-hero-play-icon" aria-hidden="true">&#9654;</span>
+              Enter Arena
+            </button>
+            <button class="ps-btn-secondary ps-hero-camera" id="ps-title-cam" type="button">Enable Camera</button>
+          </div>
+
+          <p class="ps-camera-note"><span class="ps-status-dot"></span> Camera is optional. Start with keyboard or touch, then enable hand tracking when you are ready.</p>
+
+          <div class="ps-title-features" aria-label="Game features">
+            <span>WEBCAM GESTURES</span>
+            <span>ADAPTIVE AI</span>
+            <span>ONLINE ROOMS</span>
+          </div>
+        </section>
+
+        <section class="ps-title-menu" aria-label="Main game menu">
+          <div class="ps-menu-heading">
+            <div>
+              <span class="ps-menu-eyebrow">YOUR NEXT MATCH</span>
+              <h2>Choose your fight</h2>
+            </div>
+            <span class="ps-player-count"><span class="ps-status-dot"></span> 1&ndash;8 PLAYERS</span>
+          </div>
+
+          <div class="ps-title-summary" id="ps-title-summary">HAND COMBAT &middot; BOXING &middot; TRAINING VILLAGE</div>
+
+          <div class="ps-title-hub">
+            <div class="ps-hub-tabs" role="tablist" aria-label="Game menu sections">
+              <button class="ps-hub-tab active" id="ps-tab-battle" data-hub-tab="battle" role="tab" aria-selected="true" aria-controls="ps-pane-battle" type="button">Play</button>
+              <button class="ps-hub-tab" id="ps-tab-loadout" data-hub-tab="loadout" role="tab" aria-selected="false" aria-controls="ps-pane-loadout" type="button" tabindex="-1">Fighters</button>
+              <button class="ps-hub-tab" id="ps-tab-online" data-hub-tab="online" role="tab" aria-selected="false" aria-controls="ps-pane-online" type="button" tabindex="-1">Connect</button>
+            </div>
+
+            <div class="ps-hub-pane" data-hub-pane="battle" id="ps-pane-battle" role="tabpanel" aria-labelledby="ps-tab-battle">
+              <div class="ps-panel-label-row">
+                <span>QUICK START</span>
+                <span>SOLO &middot; LOCAL</span>
+              </div>
+              <div class="ps-hub-btn-row">
+                <button class="ps-btn-secondary" id="ps-start-arcade" type="button"><span class="ps-mode-icon" aria-hidden="true">01</span> Arcade Ladder</button>
+                <button class="ps-btn-secondary" id="ps-start-daily" type="button"><span class="ps-mode-icon" aria-hidden="true">02</span> Daily Trial</button>
+                <button class="ps-btn-secondary" id="ps-start-versus" type="button"><span class="ps-mode-icon" aria-hidden="true">03</span> Local Versus</button>
+                <button class="ps-btn-secondary" id="ps-start-training" type="button"><span class="ps-mode-icon" aria-hidden="true">04</span> Training Dojo</button>
+              </div>
+              <div class="ps-title-diff-row" id="ps-diff-row">
+                <span class="ps-diff-lbl">DIFFICULTY</span>
+              </div>
+              <div class="ps-panel-label-row ps-arena-label-row">
+                <span>CHOOSE AN ARENA</span>
+                <span>UNLOCK MORE AS YOU WIN</span>
+              </div>
+              <div class="ps-arena-strip" id="ps-arena-strip"></div>
+            </div>
+
+            <div class="ps-hub-pane hidden" data-hub-pane="loadout" id="ps-pane-loadout" role="tabpanel" aria-labelledby="ps-tab-loadout" aria-hidden="true">
+              <div class="ps-panel-label-row">
+                <span>FIGHTING STYLE</span>
+                <span>MAKE IT YOURS</span>
+              </div>
+              <div class="ps-pack-grid" id="ps-pack-grid"></div>
+              <div class="ps-hub-btn-row">
+                <button class="ps-btn-secondary" id="ps-open-roster" type="button">Fighter Roster</button>
+                <button class="ps-btn-secondary" id="ps-open-abilities" type="button">Ability Designer</button>
+                <button class="ps-btn-secondary" id="ps-open-vrm" type="button">VRM Studio</button>
+              </div>
+            </div>
+
+            <div class="ps-hub-pane hidden" data-hub-pane="online" id="ps-pane-online" role="tabpanel" aria-labelledby="ps-tab-online" aria-hidden="true">
+              <div class="ps-panel-label-row">
+                <span>PLAY TOGETHER</span>
+                <span>ROOMS &amp; COMMUNITY</span>
+              </div>
+              <div class="ps-hub-btn-row">
+                <button class="ps-btn-secondary ps-online-primary" id="ps-open-online" type="button">Online Rooms <span>1v1 / 4v4</span></button>
+                <button class="ps-btn-secondary" id="ps-open-replays" type="button">Battle Replays</button>
+                <button class="ps-btn-secondary" id="ps-open-tutorial" type="button">Gesture Tutorial</button>
+                <button class="ps-btn-secondary" id="ps-open-settings" type="button">Settings &amp; Audio</button>
+              </div>
+              <p class="ps-hub-note">Create a room, invite friends with a code, review saved fights, or tune your hand-tracking setup.</p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="ps-title-footer">
+        <p class="ps-control-hint"><strong>KEYBOARD</strong> &nbsp; J/K Strike &middot; H Heavy &middot; Q/E Dodge &middot; L Block &middot; G Guard &middot; Space Special</p>
+        <span class="ps-footer-note">CAMERA &middot; KEYBOARD &middot; TOUCH</span>
+      </footer>
     `;
     this.root.appendChild(this.titleEl);
 
@@ -2442,10 +2502,15 @@ export class GameHUD {
   private switchTitleTab(tab: 'battle' | 'loadout' | 'online'): void {
     this.activeTitleTab = tab;
     for (const [id, btn] of this.titleTabBtns.entries()) {
-      btn.classList.toggle('active', id === this.activeTitleTab);
+      const selected = id === this.activeTitleTab;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-selected', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
     }
     for (const [id, pane] of this.titleTabPanes.entries()) {
-      pane.classList.toggle('hidden', id !== this.activeTitleTab);
+      const active = id === this.activeTitleTab;
+      pane.classList.toggle('hidden', !active);
+      pane.setAttribute('aria-hidden', String(!active));
     }
   }
 
