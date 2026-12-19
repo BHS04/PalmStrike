@@ -539,8 +539,15 @@ export class OnlineRoomModal {
       this.nameInputEl.value = snap.onlineLocalName;
     }
 
-    // Server panel rendering
+    // Once the authoritative room starts, close the lobby for every connected
+    // client (including spectators) so the arena is visible immediately.
     const srv = snap.serverRoom;
+    if (this.archTab === 'server' && srv?.connected && srv.phase === 'fighting') {
+      this.close();
+      return;
+    }
+
+    // Server panel rendering
     if (this.archTab === 'server') {
       const srvConnected = !!srv?.connected;
       this.statusPillEl.textContent = srvConnected
