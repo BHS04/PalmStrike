@@ -450,6 +450,7 @@ export class GameHUD {
         <div class="ps-title-top-right">
           <div class="ps-title-badge"><span class="ps-status-dot"></span> CAMERA OPTIONAL</div>
           <div class="ps-title-badge" id="ps-title-stats" aria-live="polite">WINS 0 &middot; BEST 0</div>
+          <button class="ps-btn-secondary ps-settings-shortcut" id="ps-open-settings" type="button">Settings</button>
         </div>
       </div>
 
@@ -542,7 +543,6 @@ export class GameHUD {
                 <button class="ps-btn-secondary ps-online-primary" id="ps-open-online" type="button">Online Rooms <span>1v1 / 4v4</span></button>
                 <button class="ps-btn-secondary" id="ps-open-replays" type="button">Battle Replays</button>
                 <button class="ps-btn-secondary" id="ps-open-tutorial" type="button">Gesture Tutorial</button>
-                <button class="ps-btn-secondary" id="ps-open-settings" type="button">Settings &amp; Audio</button>
               </div>
               <p class="ps-hub-note">Create a room, invite friends with a code, review saved fights, or tune your hand-tracking setup.</p>
             </div>
