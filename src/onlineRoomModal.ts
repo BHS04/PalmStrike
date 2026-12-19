@@ -1,4 +1,5 @@
 import {
+  AuthLeaderboardRow,
   AuthRoomSummary,
   ServerRoomMode,
   TeamSide,
@@ -25,6 +26,7 @@ export interface OnlineRoomCallbacks {
   onServerStartMatch: () => void;
   onServerLeaveRoom: () => void;
   onServerListRooms: () => Promise<AuthRoomSummary[]>;
+  onServerLeaderboard: () => Promise<AuthLeaderboardRow[]>;
   onVisibilityChange: (open: boolean) => void;
 }
 
@@ -60,6 +62,7 @@ export class OnlineRoomModal {
   private srvWatchBtn!: HTMLButtonElement;
   private srvRefreshBtn!: HTMLButtonElement;
   private srvRoomDirEl!: HTMLDivElement;
+  private srvLeaderboardEl!: HTMLDivElement;
   private srvActiveBoxEl!: HTMLDivElement;
   private srvRoomCodeEl!: HTMLSpanElement;
   private srvRoomMetaEl!: HTMLSpanElement;
@@ -140,6 +143,10 @@ export class OnlineRoomModal {
           </div>
 
           <div class="ps-srv-dir" id="ps-srv-dir"></div>
+          <div class="ps-panel-label-row" style="margin-top:12px;"><span>COMMUNITY LEADERBOARD</span></div>
+          <div class="ps-srv-dir" id="ps-srv-leaderboard">
+            <span class="ps-vrm-meta">Finish a server match to appear here.</span>
+          </div>
 
           <div class="ps-net-roster-wrap hidden" id="ps-srv-active">
             <div class="ps-ros-label-row">
@@ -268,6 +275,9 @@ export class OnlineRoomModal {
     this.archP2pBtn = this.el.querySelector('#ps-arch-p2p')!;
     this.serverSectionEl = this.el.querySelector('#ps-srv-section')!;
     this.p2pSectionEl = this.el.querySelector('#ps-p2p-section')!;
+    // The authoritative room server is the only public multiplayer path.
+    this.archP2pBtn.hidden = true;
+    this.p2pSectionEl.classList.add('hidden');
 
     // Server panel refs
     this.el.querySelectorAll<HTMLButtonElement>('[data-srv-mode]').forEach((btn) => {
@@ -298,6 +308,7 @@ export class OnlineRoomModal {
     this.srvWatchBtn = this.el.querySelector('#ps-srv-watch')!;
     this.srvRefreshBtn = this.el.querySelector('#ps-srv-refresh')!;
     this.srvRoomDirEl = this.el.querySelector('#ps-srv-dir')!;
+    this.srvLeaderboardEl = this.el.querySelector('#ps-srv-leaderboard')!;
     this.srvActiveBoxEl = this.el.querySelector('#ps-srv-active')!;
     this.srvRoomCodeEl = this.el.querySelector('#ps-srv-code')!;
     this.srvRoomMetaEl = this.el.querySelector('#ps-srv-meta')!;
@@ -444,8 +455,43 @@ export class OnlineRoomModal {
   }
 
   private async refreshRoomDirectory(): Promise<void> {
-    this.cachedRooms = await this.callbacks.onServerListRooms();
+    const [rooms, leaderboard] = await Promise.all([
+      this.callbacks.onServerListRooms(),
+      this.callbacks.onServerLeaderboard(),
+    ]);
+    this.cachedRooms = rooms;
     this.renderRoomDirectory();
+    this.renderLeaderboard(leaderboard);
+  }
+
+  private renderLeaderboard(rows: AuthLeaderboardRow[]): void {
+    if (!this.open || this.archTab !== 'server') return;
+    this.srvLeaderboardEl.replaceChildren();
+    if (rows.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'ps-vrm-meta';
+      empty.textContent = 'No ranked matches yet. Finish a server match to appear here.';
+      this.srvLeaderboardEl.appendChild(empty);
+      return;
+    }
+    for (const entry of rows) {
+      const row = document.createElement('div');
+      row.className = 'ps-net-roster-row';
+      const main = document.createElement('div');
+      main.className = 'ps-net-roster-main';
+      const name = document.createElement('span');
+      name.className = 'ps-net-roster-name';
+      name.textContent = '#' + entry.rank + ' · ' + entry.name;
+      const detail = document.createElement('span');
+      detail.className = 'ps-vrm-meta';
+      detail.textContent =
+        entry.wins + 'W · ' + entry.losses + 'L · ' +
+        entry.winRate.toFixed(0) + '% win rate · ' +
+        entry.kills + ' KOs';
+      main.append(name, detail);
+      row.appendChild(main);
+      this.srvLeaderboardEl.appendChild(row);
+    }
   }
 
   private renderRoomDirectory(): void {
@@ -480,13 +526,13 @@ export class OnlineRoomModal {
     }
   }
 
-  public setArchTab(tab: 'server' | 'p2p'): void {
-    this.archTab = tab;
-    this.serverSectionEl.classList.toggle('hidden', tab !== 'server');
-    this.p2pSectionEl.classList.toggle('hidden', tab !== 'p2p');
-    this.archServerBtn.className = tab === 'server' ? 'ps-btn-primary' : 'ps-btn-secondary';
-    this.archP2pBtn.className = tab === 'p2p' ? 'ps-btn-primary' : 'ps-btn-secondary';
-    if (tab === 'server') void this.refreshRoomDirectory();
+  public setArchTab(_tab: 'server' | 'p2p'): void {
+    this.archTab = 'server';
+    this.serverSectionEl.classList.remove('hidden');
+    this.p2pSectionEl.classList.add('hidden');
+    this.archP2pBtn.hidden = true;
+    this.archServerBtn.className = 'ps-btn-primary';
+    void this.refreshRoomDirectory();
   }
 
   public setMode(m: 'host' | 'join'): void {
@@ -497,17 +543,9 @@ export class OnlineRoomModal {
     this.tabJoinBtn.className = m === 'join' ? 'ps-btn-primary' : 'ps-btn-secondary';
   }
 
-  public openWithInvite(roomCode: string, inviteToken?: string): void {
-    if (inviteToken) {
-      this.setArchTab('p2p');
-      this.setMode('join');
-      if (roomCode) this.joinCodeInputEl.value = normalizeRoomCode(roomCode);
-      this.offerInEl.value = inviteToken;
-      this.manualDetailsEl.open = true;
-    } else {
-      this.setArchTab('server');
-      if (roomCode) this.srvJoinCodeEl.value = normalizeRoomCode(roomCode);
-    }
+  public openWithInvite(roomCode: string, _inviteToken?: string): void {
+    this.setArchTab('server');
+    if (roomCode) this.srvJoinCodeEl.value = normalizeRoomCode(roomCode);
     this.show();
   }
 

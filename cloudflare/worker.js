@@ -49,6 +49,11 @@ function safeName(value) {
 function safeStyle(value) {
   return typeof value === "string" && /^[a-z0-9_-]{1,24}$/i.test(value) ? value : "boxing";
 }
+function safePlayerId(value) {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : crypto.randomUUID();
+}
 function makeRoom(code, mode, gamePack, hostId) {
   return {
     code,
@@ -61,6 +66,9 @@ function makeRoom(code, mode, gamePack, hostId) {
     blueScore: 0,
     winnerText: "",
     nextEventId: 1,
+    matchId: "",
+    matchStartedAt: 0,
+    matchRecorded: false,
     fighters: new Map(),
     clients: new Map(),
     events: [],
@@ -105,6 +113,7 @@ function assignSpawns(room) {
 function makeFighter(conn, team) {
   return {
     id: conn.id,
+    playerId: conn.playerId,
     name: conn.name,
     styleId: conn.styleId,
     team,
@@ -182,6 +191,9 @@ function serializeRoom(room) {
     blueScore: room.blueScore,
     winnerText: room.winnerText,
     nextEventId: room.nextEventId,
+    matchId: room.matchId || "",
+    matchStartedAt: room.matchStartedAt || 0,
+    matchRecorded: room.matchRecorded === true,
     fighters: Array.from(room.fighters.values()),
     events: room.events,
   };
@@ -189,6 +201,9 @@ function serializeRoom(room) {
 function restoreRoom(data) {
   return {
     ...data,
+    matchId: data.matchId || "",
+    matchStartedAt: data.matchStartedAt || 0,
+    matchRecorded: data.matchRecorded === true,
     fighters: new Map((data.fighters || []).map((fighter) => [fighter.id, fighter])),
     clients: new Map(),
     events: Array.isArray(data.events) ? data.events : [],
@@ -435,23 +450,65 @@ export class RoomHub extends DurableObject {
     this.ready = ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_state (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
       ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_directory (code TEXT PRIMARY KEY, mode TEXT NOT NULL, game_pack TEXT NOT NULL, players INTEGER NOT NULL, max_players INTEGER NOT NULL, spectators INTEGER NOT NULL, phase TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_match_history (match_id TEXT PRIMARY KEY, room_code TEXT NOT NULL, mode TEXT NOT NULL, game_pack TEXT NOT NULL, winner_team TEXT NOT NULL, duration_seconds INTEGER NOT NULL, ended_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_player_stats (player_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ps_match_players (match_id TEXT NOT NULL, player_id TEXT NOT NULL, display_name TEXT NOT NULL, team TEXT NOT NULL, outcome TEXT NOT NULL, kills INTEGER NOT NULL, deaths INTEGER NOT NULL, PRIMARY KEY (match_id, player_id))");
       const row = ctx.storage.sql.exec("SELECT data FROM room_state WHERE id = ?", "room").toArray()[0];
       if (row && typeof row.data === "string") {
         try {
           this.room = restoreRoom(JSON.parse(row.data));
-          // Standard WebSockets close if a Worker instance is evicted. Reopen the room
-          // as a clean lobby rather than leaving disconnected fighters occupying slots.
-          this.room.phase = "lobby";
-          this.room.hostId = "";
-          this.room.fighters.clear();
-          this.room.clients.clear();
-          this.room.events = [];
-          this.room.winnerText = "";
+          // Hibernatable WebSockets are reattached from their serialized connection
+          // metadata after the object wakes; restoreLiveConnections rebuilds the Map.
         } catch {
           this.room = null;
         }
       }
     });
+  }
+
+  async restoreLiveConnections(preserved = null) {
+    if (!this.room) return;
+    const live = new Map();
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const attachment = ws.deserializeAttachment();
+        if (!attachment || typeof attachment.id !== "string") continue;
+        live.set(attachment.id, {
+          ...attachment,
+          ws,
+          spectator: attachment.spectator === true,
+          messageWindowStartedAt: Number(attachment.messageWindowStartedAt) || Date.now(),
+          messageCount: Number(attachment.messageCount) || 0,
+        });
+      } catch {
+        // Ignore sockets without a valid PalmStrike attachment.
+      }
+    }
+    if (preserved && typeof preserved.id === "string" && !live.has(preserved.id)) {
+      live.set(preserved.id, { ...preserved });
+    }
+
+    const previous = this.room.clients || new Map();
+    for (const id of previous.keys()) {
+      if (!live.has(id)) this.room.fighters.delete(id);
+    }
+    this.room.clients = live;
+
+    if (live.size === 0) {
+      const code = this.room.code;
+      this.room = null;
+      await this.persistRoom();
+      await this.removeFromDirectory(code);
+      return;
+    }
+
+    if (!this.room.clients.has(this.room.hostId)) {
+      const nextPlayer = Array.from(live.values()).find((client) => !client.spectator);
+      this.room.hostId = nextPlayer?.id || Array.from(live.keys())[0] || "";
+    }
+    if (this.room.phase === "fighting" && this.tickTimer === null) {
+      this.startSimulation();
+    }
   }
 
   async fetch(request) {
@@ -461,48 +518,42 @@ export class RoomHub extends DurableObject {
     if (url.pathname !== "/ws/arena" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return json({ error: "Not found" }, 404);
     }
+    await this.restoreLiveConnections();
+
     const action = url.searchParams.get("action");
     const requestedCode = (url.searchParams.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
     const mode = validMode(url.searchParams.get("mode")) ? url.searchParams.get("mode") : "4v4";
     const gamePack = validPack(url.searchParams.get("gamePack")) ? url.searchParams.get("gamePack") : "hand_combat";
     const name = safeName(url.searchParams.get("name"));
     const styleId = safeStyle(url.searchParams.get("styleId"));
+    const playerId = safePlayerId(url.searchParams.get("playerId"));
     const spectate = url.searchParams.get("spectate") === "1";
+
+    if (action !== "create" && action !== "join") {
+      return json({ error: "Invalid room action." }, 400);
+    }
+    if (!/^[A-Z0-9]{6}$/.test(requestedCode)) {
+      return json({ error: "Enter a valid six-character room code." }, 400);
+    }
+
+    const code = requestedCode;
+    if (action === "create") {
+      if (this.room && this.room.clients.size > 0) {
+        return json({ error: "Room code collision. Please create the room again." }, 409);
+      }
+      this.room = makeRoom(code, mode, gamePack, "");
+    } else if (!this.room || this.room.code !== code) {
+      return json({ error: "Room " + (code || "?") + " not found." }, 404);
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    server.accept();
-
-    if (action !== "create" && action !== "join") {
-      server.send(JSON.stringify({ type: "error", message: "Invalid room action." }));
-      server.close(1008, "Invalid room action");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    if (action === "join" && !/^[A-Z0-9]{6}$/.test(requestedCode)) {
-      server.send(JSON.stringify({ type: "error", message: "Enter a valid six-character room code." }));
-      server.close(1008, "Invalid room code");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
-    const code = action === "create" ? requestedCode : requestedCode;
-    if (action === "create") {
-      if (this.room && this.room.clients.size > 0) {
-        server.send(JSON.stringify({ type: "error", message: "Room code collision. Please create the room again." }));
-        server.close(1013, "Room code collision");
-        return new Response(null, { status: 101, webSocket: client });
-      }
-      this.room = makeRoom(code, mode, gamePack, "");
-    } else if (!this.room) {
-      server.send(JSON.stringify({ type: "error", message: "Room " + (code || "?") + " not found." }));
-      server.close(1008, "Room not found");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
     const conn = {
       id: "p_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
       ws: server,
       spectator: false,
+      playerId,
       name,
       styleId,
       messageWindowStartedAt: Date.now(),
@@ -511,6 +562,16 @@ export class RoomHub extends DurableObject {
     const room = this.room;
     const full = room.fighters.size >= maxFighters(room.mode);
     conn.spectator = spectate || full || room.phase === "fighting";
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({
+      id: conn.id,
+      playerId: conn.playerId,
+      name: conn.name,
+      styleId: conn.styleId,
+      spectator: conn.spectator,
+      messageWindowStartedAt: conn.messageWindowStartedAt,
+      messageCount: conn.messageCount,
+    });
     room.clients.set(conn.id, conn);
 
     let team = "spectator";
@@ -522,14 +583,6 @@ export class RoomHub extends DurableObject {
     }
     if (!room.hostId) room.hostId = conn.id;
 
-    server.addEventListener("message", (event) => {
-      const raw = typeof event.data === "string" ? event.data :
-        event.data instanceof ArrayBuffer ? new TextDecoder().decode(event.data) : "";
-      void this.handleMessage(conn, raw);
-    });
-    server.addEventListener("close", () => { void this.detachClient(conn); });
-    server.addEventListener("error", () => { void this.detachClient(conn); });
-
     server.send(JSON.stringify({ type: "joined", selfId: conn.id, roomCode: room.code, team }));
     broadcastRoom(room);
     await this.persistRoom();
@@ -537,11 +590,117 @@ export class RoomHub extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  async webSocketMessage(ws, message) {
+    await this.ready;
+    await this.restoreLiveConnections();
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment();
+    } catch {
+      return;
+    }
+    const conn = attachment && this.room?.clients.get(attachment.id);
+    if (!conn) return;
+    const raw = typeof message === "string"
+      ? message
+      : message instanceof ArrayBuffer
+        ? new TextDecoder().decode(message)
+        : "";
+    await this.handleMessage(conn, raw);
+    try {
+      ws.serializeAttachment({
+        id: conn.id,
+        playerId: conn.playerId,
+        name: conn.name,
+        styleId: conn.styleId,
+        spectator: conn.spectator,
+        messageWindowStartedAt: conn.messageWindowStartedAt,
+        messageCount: conn.messageCount,
+      });
+    } catch {
+      // A closing socket no longer needs its attachment refreshed.
+    }
+  }
+
+  async webSocketClose(ws, code, reason, wasClean) {
+    await this.ready;
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment();
+    } catch {
+      return;
+    }
+    await this.restoreLiveConnections(attachment);
+    const conn = attachment && this.room?.clients.get(attachment.id);
+    if (conn) await this.detachClient(conn);
+    try {
+      if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+        ws.close(code, reason);
+      } else {
+        ws.close();
+      }
+    } catch {
+      // The peer may already have closed the connection.
+    }
+  }
+
+  async webSocketError(ws, error) {
+    console.error("PalmStrike room socket error", error);
+    try { ws.close(1011, "WebSocket error"); } catch { /* ignored */ }
+    await this.webSocketClose(ws, 1011, "WebSocket error", false);
+  }
+
   async directoryFetch(request, url) {
     if (url.pathname === "/_directory/list" && request.method === "GET") {
       this.ctx.storage.sql.exec("DELETE FROM room_directory WHERE updated_at < ?", Date.now() - 2 * 60 * 60 * 1000);
       const rows = this.ctx.storage.sql.exec("SELECT code, mode, game_pack AS gamePack, players, max_players AS maxPlayers, spectators, phase FROM room_directory ORDER BY updated_at DESC LIMIT 100").toArray();
       return json({ rooms: rows });
+    }
+    if (url.pathname === "/_directory/leaderboard" && request.method === "GET") {
+      const requested = Number(url.searchParams.get("limit") || 10);
+      const limit = Number.isFinite(requested) ? Math.max(1, Math.min(25, Math.floor(requested))) : 10;
+      const rows = this.ctx.storage.sql.exec(
+        "SELECT display_name AS name, wins, losses, draws, matches, kills, deaths, ROUND(CASE WHEN matches > 0 THEN 100.0 * wins / matches ELSE 0 END, 1) AS winRate FROM ps_player_stats WHERE matches > 0 ORDER BY wins DESC, winRate DESC, kills DESC, matches ASC, display_name COLLATE NOCASE ASC LIMIT ?",
+        limit,
+      ).toArray();
+      return json({ leaderboard: rows.map((row, index) => ({ rank: index + 1, ...row })) });
+    }
+    if (url.pathname === "/_directory/record-match" && request.method === "POST") {
+      const match = await request.json();
+      if (!match || typeof match.matchId !== "string" || !Array.isArray(match.players) || match.players.length < 2 || match.players.length > 8) {
+        return json({ error: "Invalid match record." }, 400);
+      }
+      const stored = this.ctx.storage.transactionSync(() => {
+        const inserted = this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO ps_match_history (match_id, room_code, mode, game_pack, winner_team, duration_seconds, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING match_id",
+          match.matchId.slice(0, 64),
+          String(match.roomCode || "").slice(0, 6),
+          String(match.mode || "4v4").slice(0, 8),
+          String(match.gamePack || "hand_combat").slice(0, 32),
+          String(match.winnerTeam || "draw").slice(0, 8),
+          Math.max(0, Math.min(3600, Number(match.durationSeconds) || 0)),
+          Date.now(),
+        ).toArray();
+        if (inserted.length === 0) return false;
+        for (const player of match.players) {
+          const playerId = safePlayerId(player.playerId);
+          const displayName = safeName(player.name);
+          const outcome = player.outcome === "win" || player.outcome === "loss" ? player.outcome : "draw";
+          const kills = Math.max(0, Math.min(1000, Math.floor(Number(player.kills) || 0)));
+          const deaths = Math.max(0, Math.min(1000, Math.floor(Number(player.deaths) || 0)));
+          this.ctx.storage.sql.exec(
+            "INSERT INTO ps_player_stats (player_id, display_name, wins, losses, draws, matches, kills, deaths, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(player_id) DO UPDATE SET display_name=excluded.display_name, wins=ps_player_stats.wins+excluded.wins, losses=ps_player_stats.losses+excluded.losses, draws=ps_player_stats.draws+excluded.draws, matches=ps_player_stats.matches+1, kills=ps_player_stats.kills+excluded.kills, deaths=ps_player_stats.deaths+excluded.deaths, updated_at=excluded.updated_at",
+            playerId, displayName, outcome === "win" ? 1 : 0, outcome === "loss" ? 1 : 0, outcome === "draw" ? 1 : 0, kills, deaths, Date.now(),
+          );
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO ps_match_players (match_id, player_id, display_name, team, outcome, kills, deaths) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            String(match.matchId).slice(0, 64), playerId, displayName,
+            String(player.team || "ffa").slice(0, 12), outcome, kills, deaths,
+          );
+        }
+        return true;
+      });
+      return json({ ok: true, stored });
     }
     if (url.pathname === "/_directory/upsert" && request.method === "POST") {
       const summary = await request.json();
@@ -676,6 +835,9 @@ export class RoomHub extends DurableObject {
       room.winnerText = "";
       room.roundTimer = room.mode === "1v1" ? 99 : 120;
       room.events = [];
+      room.matchId = crypto.randomUUID();
+      room.matchStartedAt = Date.now();
+      room.matchRecorded = false;
       for (const fighter of room.fighters.values()) resetFighter(fighter);
       assignSpawns(room);
       this.startSimulation();
@@ -710,6 +872,19 @@ export class RoomHub extends DurableObject {
         fighter.hitDone = false;
         if (action === "dodge_left" || action === "dodge_right") fighter.dodgeTimer = 0.34;
       }
+      try {
+        conn.ws.serializeAttachment({
+          id: conn.id,
+          playerId: conn.playerId,
+          name: conn.name,
+          styleId: conn.styleId,
+          spectator: conn.spectator,
+          messageWindowStartedAt: conn.messageWindowStartedAt,
+          messageCount: conn.messageCount,
+        });
+      } catch {
+        // Socket may have closed while the input was being processed.
+      }
     }
   }
 
@@ -718,6 +893,58 @@ export class RoomHub extends DurableObject {
     this.lastTickAt = Date.now();
     this.lastPersistAt = this.lastTickAt;
     this.tickTimer = setInterval(() => { void this.simulationTick(); }, 50);
+  }
+
+  async recordMatch(room) {
+    const fighters = Array.from(room.fighters.values());
+    if (fighters.length < 2) return false;
+    let winnerTeam = "draw";
+    let winnerPlayerId = "";
+    if (room.mode === "royale") {
+      const ranking = [...fighters].sort((a, b) => b.kills - a.kills || b.hp - a.hp);
+      winnerPlayerId = ranking[0]?.playerId || "";
+      winnerTeam = winnerPlayerId ? "ffa" : "draw";
+    } else if (room.redScore > room.blueScore) {
+      winnerTeam = "red";
+    } else if (room.blueScore > room.redScore) {
+      winnerTeam = "blue";
+    }
+    const durationSeconds = Math.max(0, Math.floor((Date.now() - (room.matchStartedAt || Date.now())) / 1000));
+    const players = fighters.map((fighter) => {
+      const won = room.mode === "royale"
+        ? fighter.playerId === winnerPlayerId
+        : winnerTeam !== "draw" && fighter.team === winnerTeam;
+      return {
+        playerId: fighter.playerId,
+        name: fighter.name,
+        team: fighter.team,
+        kills: fighter.kills,
+        deaths: fighter.deaths,
+        outcome: winnerTeam === "draw" ? "draw" : won ? "win" : "loss",
+      };
+    });
+    const directory = this.env.ROOMS.getByName("__directory__");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const response = await directory.fetch(new Request("https://internal/_directory/record-match", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            matchId: room.matchId || crypto.randomUUID(),
+            roomCode: room.code,
+            mode: room.mode,
+            gamePack: room.gamePack,
+            winnerTeam,
+            durationSeconds,
+            players,
+          }),
+        }));
+        if (response.ok) return true;
+      } catch (error) {
+        if (attempt === 2) console.error("PalmStrike match history write failed", error);
+      }
+    }
+    return false;
   }
 
   async simulationTick() {
@@ -731,6 +958,9 @@ export class RoomHub extends DurableObject {
     const dt = Math.max(0.001, Math.min(0.1, (now - this.lastTickAt) / 1000));
     this.lastTickAt = now;
     stepRoom(room, dt);
+    if (room.phase === "ended" && !room.matchRecorded) {
+      room.matchRecorded = await this.recordMatch(room);
+    }
     broadcastRoom(room);
     if (room.phase !== "fighting") {
       if (this.tickTimer !== null) clearInterval(this.tickTimer);
@@ -779,6 +1009,12 @@ export default {
     if (url.pathname === "/api/rooms" && request.method === "GET") {
       const directory = env.ROOMS.getByName("__directory__");
       return addCors(request, await directory.fetch(new Request("https://internal/_directory/list")));
+    }
+    if (url.pathname === "/api/leaderboard" && request.method === "GET") {
+      const directory = env.ROOMS.getByName("__directory__");
+      const target = new URL("https://internal/_directory/leaderboard");
+      target.searchParams.set("limit", url.searchParams.get("limit") || "10");
+      return addCors(request, await directory.fetch(new Request(target)));
     }
     if (url.pathname === "/ws/arena" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       let action = url.searchParams.get("action");

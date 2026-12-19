@@ -157,6 +157,7 @@ class PalmStrikeScript extends xb.Script {
   private inputHub!: InputHub;
   private webcamProvider: WebcamHandProvider | null = null;
   private pendingCameraAction: (() => void) | null = null;
+  private cameraPausePhase: GamePhase | null = null;
   private p2CustomVrm: VrmAvatarController | null = null;
   private p2PinnedCustomVrm = false;
   private vrmStore = new VrmPersistenceStore();
@@ -802,6 +803,7 @@ class PalmStrikeScript extends xb.Script {
         this.pushHud();
       },
       onServerListRooms: () => this.authClient.listRooms(),
+      onServerLeaderboard: () => this.authClient.listLeaderboard(10),
       onStudioOverlayChange: (open) => {
         this.studioOpen = open;
         this.pushHud();
@@ -959,13 +961,27 @@ class PalmStrikeScript extends xb.Script {
             this.cameraStatus = status;
             this.gestureLabel = label;
             if (status !== 'active') this.handTrails?.clear();
-            if (status === 'active' && this.pendingCameraAction) {
-              const pending = this.pendingCameraAction;
-              this.pendingCameraAction = null;
-              pending();
+            if (status === 'active') {
+              if (this.pendingCameraAction) {
+                const pending = this.pendingCameraAction;
+                this.pendingCameraAction = null;
+                pending();
+              } else if (this.cameraPausePhase !== null) {
+                this.phase = this.cameraPausePhase;
+                this.cameraPausePhase = null;
+                this.sound.setAmbianceIntensity(
+                  this.phase === GamePhase.PLAYING ? 'combat' : 'calm',
+                );
+              }
             } else if (status === 'denied' || status === 'unavailable' || status === 'error') {
               this.pendingCameraAction = null;
-              this.triggerCallout('CAMERA ACCESS REQUIRED');
+              this.triggerCallout(
+                status === 'denied'
+                  ? 'ALLOW CAMERA ACCESS IN YOUR BROWSER'
+                  : status === 'unavailable'
+                    ? 'NO CAMERA FOUND'
+                    : 'HAND TRACKING FAILED TO LOAD',
+              );
             }
             const watchingServerRoom =
               this.mode === 'server_arena' && this.authClient?.getSnapshot().selfTeam === 'spectator';
@@ -976,6 +992,7 @@ class PalmStrikeScript extends xb.Script {
               (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING || this.phase === GamePhase.EXPLORE)
             ) {
               this.releaseNetworkInput();
+              this.cameraPausePhase = this.phase;
               this.phase = GamePhase.PAUSED;
               this.sound.setAmbianceIntensity('calm');
               this.triggerCallout('CAMERA REQUIRED TO PLAY');
@@ -1031,21 +1048,68 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private async toggleCamera(): Promise<void> {
-    // Ignore repeated taps while the camera module or camera itself is starting.
-    if (this.gestureLoadPromise || this.cameraStatus === 'loading') return;
-    if (!this.gesture) {
-      this.cameraStatus = 'loading';
-      this.gestureLabel = 'Loading hand AI';
-      this.pushHud();
+    if (this.cameraStatus === 'loading') return;
+    if (this.cameraStatus === 'active') {
+      this.gesture?.stop();
+      return;
     }
+
+    // Start getUserMedia synchronously in the click's activation window. Loading
+    // MediaPipe first can outlive that window and suppress the browser permission prompt.
+    let cameraRequest: Promise<MediaStream> | null = null;
+    if (navigator.mediaDevices?.getUserMedia) {
+      try {
+        cameraRequest = navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            facingMode: 'user',
+          },
+          audio: false,
+        });
+        // A rejection can arrive while the hand-tracking module is still loading.
+        // Attach a handler immediately; the original promise is still awaited below.
+        void cameraRequest.catch(() => undefined);
+      } catch (error) {
+        cameraRequest = Promise.reject(error);
+        void cameraRequest.catch(() => undefined);
+      }
+    }
+
+    this.cameraStatus = 'loading';
+    this.gestureLabel = cameraRequest ? 'Requesting camera permission' : 'Loading hand AI';
+    this.pushHud();
+
     try {
       const engine = await this.ensureGestureEngine();
-      await engine.toggle();
-    } catch {
+      if (cameraRequest) {
+        const stream = await cameraRequest;
+        await engine.start(stream);
+      } else {
+        await engine.toggle();
+      }
+    } catch (error) {
       this.pendingCameraAction = null;
-      this.cameraStatus = 'error';
-      this.gestureLabel = 'Hand AI failed to load';
-      this.triggerCallout('HAND AI LOAD FAILED');
+      const name = error instanceof DOMException ? error.name : '';
+      this.cameraStatus =
+        name === 'NotAllowedError' || name === 'PermissionDeniedError'
+          ? 'denied'
+          : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+            ? 'unavailable'
+            : 'error';
+      this.gestureLabel =
+        this.cameraStatus === 'denied'
+          ? 'Camera permission denied'
+          : this.cameraStatus === 'unavailable'
+            ? 'No camera found'
+            : 'Hand tracking failed';
+      this.triggerCallout(
+        this.cameraStatus === 'denied'
+          ? 'ALLOW CAMERA ACCESS IN YOUR BROWSER'
+          : this.cameraStatus === 'unavailable'
+            ? 'NO CAMERA FOUND'
+            : 'HAND TRACKING FAILED TO LOAD',
+      );
       this.pushHud();
     }
   }
