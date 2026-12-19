@@ -559,10 +559,15 @@ export class OnlineRoomModal {
           'hidden',
           srv.mode !== '4v4' || srv.selfTeam === 'spectator' || srv.phase !== 'lobby',
         );
-        this.srvStartBtn.classList.toggle(
-          'hidden',
-          srv.selfId !== srv.hostId || srv.phase === 'fighting',
-        );
+        const canHostStart = srv.selfId === srv.hostId && srv.phase === 'lobby';
+        const waitingForFighter = srv.fighters.length < 2;
+        this.srvStartBtn.classList.toggle('hidden', !canHostStart);
+        this.srvStartBtn.disabled = waitingForFighter;
+        this.srvStartBtn.textContent = waitingForFighter
+          ? 'Waiting for another fighter'
+          : srv.mode === '4v4'
+            ? 'Start 4v4 Match'
+            : 'Start Match';
         this.srvRosterListEl.innerHTML = '';
         for (const f of srv.fighters) {
           const row = document.createElement('div');
