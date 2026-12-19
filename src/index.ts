@@ -3241,6 +3241,8 @@ class PalmStrikeScript extends xb.Script {
       if (this.bufferedTimer <= 0) this.bufferedMove = MoveType.NONE;
     }
 
+    const inputState = this.inputHub.poll(dt, nowMs);
+
     if (inputState.guardHeld && !this.playerHeldBlock) {
       this.sound.playGuardRaise(false);
       this.p1ParryTimer = PARRY_WINDOW_SEC;
