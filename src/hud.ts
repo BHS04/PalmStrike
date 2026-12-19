@@ -2050,6 +2050,7 @@ export class GameHUD {
     this.titleCamBtn.textContent = camActive ? 'Camera Ready' : camLabel === 'Cam: Off' ? 'Enable Camera' : camLabel;
     this.titleCamBtn.classList.toggle('active', camActive);
 
+    const isReplay = snap.phase === GamePhase.REPLAY;
     const voice = this.callbacks.getVoiceChatState();
     const canUseVoice =
       snap.mode === 'server_arena' &&
@@ -2082,7 +2083,6 @@ export class GameHUD {
 
     // Show PIP only when camera is active or loading (hidden during replay playback)
     this.pipVisible = snap.cameraStatus === 'active' || snap.cameraStatus === 'loading';
-    const isReplay = snap.phase === GamePhase.REPLAY;
     this.pipCardEl.classList.toggle('hidden', !this.pipVisible || isTitle || isReplay);
     this.dockAnchorEl.classList.toggle('hidden', isReplay);
     this.replayBarEl.classList.toggle('hidden', !isReplay || !snap.replayState);
