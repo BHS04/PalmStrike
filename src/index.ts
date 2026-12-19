@@ -803,6 +803,7 @@ class PalmStrikeScript extends xb.Script {
         this.pushHud();
       },
       onServerListRooms: () => this.authClient.listRooms(),
+      onServerLeaderboard: () => this.authClient.listLeaderboard(10),
       onStudioOverlayChange: (open) => {
         this.studioOpen = open;
         this.pushHud();
