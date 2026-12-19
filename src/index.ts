@@ -989,7 +989,7 @@ class PalmStrikeScript extends xb.Script {
     if (this.gesture) return this.gesture;
     if (this.gestureLoadPromise) return this.gestureLoadPromise;
 
-    this.gestureLoadPromise = import('./gestureEngine.ts')
+    const loading = import('./gestureEngine.ts')
       .then(({ GestureEngine: GestureEngineClass }) => {
         const engine = new GestureEngineClass(
           (move, isEdge) => {
@@ -1041,8 +1041,9 @@ class PalmStrikeScript extends xb.Script {
       .finally(() => {
         this.gestureLoadPromise = null;
       });
+    this.gestureLoadPromise = loading;
 
-    return this.gestureLoadPromise;
+    return loading;
   }
 
   private async toggleCamera(): Promise<void> {
