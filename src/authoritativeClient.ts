@@ -78,6 +78,12 @@ export interface AuthoritativeInputPayload {
   strongGuard: boolean;
 }
 
+const ARENA_BASE_URL = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
+    ?.VITE_ARENA_URL ?? 'https://palmstrike-arena.palmstrike-bhs04.workers.dev'
+).replace(/\\/+$/, '');
+const ARENA_WS_URL = ARENA_BASE_URL.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+
 /**
  * WebSocket client for the server-authoritative multi-room arena engine.
  * Clients transmit ONLY normalized movement axes and actions; the server
@@ -132,7 +138,7 @@ export class AuthoritativeRoomClient {
 
   public async listRooms(): Promise<AuthRoomSummary[]> {
     try {
-      const res = await fetch('/api/rooms');
+      const res = await fetch(ARENA_BASE_URL + '/api/rooms');
       if (!res.ok) return [];
       const data = (await res.json()) as { rooms?: AuthRoomSummary[] };
       return Array.isArray(data.rooms) ? data.rooms : [];
@@ -141,9 +147,24 @@ export class AuthoritativeRoomClient {
     }
   }
 
-  private getWsEndpoint(): string {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws/arena`;
+  private getWsEndpoint(opts: {
+    action: 'create' | 'join';
+    roomCode?: string;
+    mode: ServerRoomMode;
+    gamePack: GamePackId;
+    name: string;
+    styleId: FighterStyleId;
+    spectate?: boolean;
+  }): string {
+    const url = new URL(ARENA_WS_URL + '/ws/arena');
+    url.searchParams.set('action', opts.action);
+    url.searchParams.set('mode', opts.mode);
+    url.searchParams.set('gamePack', opts.gamePack);
+    url.searchParams.set('name', opts.name || 'Fighter');
+    url.searchParams.set('styleId', opts.styleId);
+    if (opts.action === 'join' && opts.roomCode) url.searchParams.set('room', opts.roomCode);
+    if (opts.spectate) url.searchParams.set('spectate', '1');
+    return url.toString();
   }
 
   public connectAndJoin(opts: {
@@ -167,21 +188,10 @@ export class AuthoritativeRoomClient {
     this.onSnapshot(this.state);
 
     try {
-      const ws = new WebSocket(this.getWsEndpoint());
+      const ws = new WebSocket(this.getWsEndpoint(opts));
       this.ws = ws;
 
       ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: opts.action === 'create' ? 'create_room' : 'join_room',
-            roomCode: opts.roomCode,
-            mode: opts.mode,
-            gamePack: opts.gamePack,
-            name: opts.name || 'Fighter',
-            styleId: opts.styleId,
-            spectate: !!opts.spectate,
-          }),
-        );
         this.startPing();
       };
 
