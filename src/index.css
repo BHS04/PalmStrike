@@ -4775,3 +4775,343 @@ canvas {
   margin-top: 3px;
   color: rgba(245, 239, 227, 0.56);
 }
+
+
+/* Simple game settings — everyday controls first, diagnostics out of sight. */
+.ps-settings-backdrop {
+  overflow-y: auto;
+  padding: max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+}
+
+.ps-settings-card {
+  width: min(600px, 96vw);
+  max-height: min(92dvh, 820px);
+  border-radius: 16px;
+  padding: 20px;
+  gap: 16px;
+}
+
+.ps-settings-intro {
+  margin: 4px 0 0;
+  color: var(--ps-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ps-settings-basic {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ps-setting-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.105);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.ps-setting-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ps-setting-eyebrow {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ps-gold);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+}
+
+.ps-setting-section h3 {
+  margin: 0;
+  color: var(--ps-ink);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.ps-setting-section-head p {
+  margin: 4px 0 0;
+  color: var(--ps-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.ps-setting-status {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border: 1px solid var(--ps-border-subtle);
+  border-radius: 999px;
+  color: var(--ps-muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+}
+
+.ps-setting-status.active {
+  border-color: rgba(56, 194, 154, 0.4);
+  background: rgba(56, 194, 154, 0.08);
+  color: #9be8ce;
+}
+
+.ps-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ps-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ps-setting-copy strong,
+.ps-setting-slider-head strong {
+  color: var(--ps-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ps-setting-copy span,
+.ps-setting-slider-head small {
+  display: block;
+  color: var(--ps-muted);
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.ps-setting-action {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+
+.ps-setting-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ps-setting-slider-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ps-setting-slider-head b {
+  flex: 0 0 auto;
+  color: var(--ps-gold-bright);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-setting-slider input[type='range'] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--ps-gold);
+  cursor: pointer;
+}
+
+.ps-setting-range {
+  display: flex;
+  justify-content: space-between;
+  color: rgba(245, 239, 227, 0.42);
+  font-family: var(--font-mono);
+  font-size: 8px;
+}
+
+.ps-settings-advanced {
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ps-settings-advanced > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  color: var(--ps-ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.ps-settings-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ps-settings-advanced > summary > span:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ps-settings-advanced > summary strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ps-settings-advanced > summary small {
+  color: var(--ps-muted);
+  font-size: 9px;
+}
+
+.ps-settings-advanced-chevron {
+  color: var(--ps-gold);
+  font-family: var(--font-mono);
+  font-size: 19px;
+  line-height: 1;
+  transition: transform 120ms ease;
+}
+
+.ps-settings-advanced[open] .ps-settings-advanced-chevron {
+  transform: rotate(45deg);
+}
+
+.ps-settings-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 13px 13px;
+}
+
+.ps-settings-advanced-note {
+  margin: 0;
+  color: var(--ps-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.ps-settings-advanced .ps-settings-grid {
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: 10px;
+}
+
+.ps-settings-advanced .ps-cal-controls-col {
+  padding: 10px;
+  gap: 10px;
+}
+
+.ps-settings-advanced .ps-cal-col {
+  min-width: 0;
+}
+
+.ps-settings-footer {
+  align-items: center;
+  padding-top: 12px;
+}
+
+.ps-settings-footer .ps-btn-primary,
+.ps-settings-footer .ps-btn-secondary {
+  min-height: 38px;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-family: var(--font-ui);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+
+.ps-settings-shortcut {
+  min-height: 34px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+
+.ps-settings-card button:focus-visible,
+.ps-settings-card input:focus-visible,
+.ps-settings-advanced > summary:focus-visible {
+  outline: 2px solid var(--ps-gold-bright);
+  outline-offset: 3px;
+}
+
+@media (max-width: 720px) {
+  .ps-settings-backdrop {
+    align-items: flex-start;
+    padding: 10px;
+  }
+
+  .ps-settings-card {
+    width: 100%;
+    max-height: calc(100dvh - 20px);
+    padding: 14px;
+    border-radius: 12px;
+    gap: 12px;
+  }
+
+  .ps-setting-section {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  .ps-settings-advanced .ps-settings-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ps-settings-advanced .ps-cal-col {
+    order: 0;
+  }
+
+  .ps-settings-advanced .ps-cal-controls-col {
+    order: 1;
+  }
+
+  .ps-settings-footer {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 420px) {
+  .ps-setting-section-head {
+    flex-direction: column;
+  }
+
+  .ps-setting-status {
+    align-self: flex-start;
+  }
+
+  .ps-setting-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .ps-setting-action {
+    align-self: flex-start;
+  }
+
+  .ps-settings-footer {
+    gap: 8px;
+  }
+
+  .ps-settings-footer .ps-settings-group {
+    width: 100%;
+  }
+
+  .ps-settings-footer #ps-cal-done {
+    width: 100%;
+  }
+}
