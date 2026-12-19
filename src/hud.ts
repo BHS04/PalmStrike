@@ -1527,8 +1527,12 @@ export class GameHUD {
     this.settingsEl.querySelector('#ps-cal-reset')!.addEventListener('click', () => {
       this.resetCalibrationWizard();
       this.applyCalibrationUpdate({ ...DEFAULT_CALIBRATION });
+      this.settingsSensitivitySlider.value = '1';
+      this.settingsSensitivityValueEl.textContent = '1.0x';
+      this.callbacks.onSensitivityChange(1);
       this.callbacks.onSfxVolumeChange(0.85);
       this.callbacks.onAmbianceVolumeChange(0.45);
+      if (this.lastSnapCache?.save.muted) this.callbacks.onToggleMute();
     });
     this.calWizardBtn.addEventListener('click', () => this.startCalibrationWizard());
   }
