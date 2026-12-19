@@ -111,6 +111,11 @@ export class RoomVoiceChat {
       this.localTrack = stream.getAudioTracks()[0] ?? null;
       if (!this.localTrack) throw new Error('No microphone audio track was found.');
       this.identity = { ...identity };
+      this.localTrack.addEventListener('ended', () => {
+        if (this.state.joined && !this.closed) {
+          void this.fail('Microphone disconnected. Rejoin voice when it is available.');
+        }
+      }, { once: true });
 
       const sessions = await this.request('join');
       this.publisherSessionId = this.requiredString(sessions.publisherSessionId, 'publisher session');
@@ -128,13 +133,13 @@ export class RoomVoiceChat {
       this.publisher.addEventListener('connectionstatechange', () => {
         if (this.closed) return;
         if (this.publisher?.connectionState === 'failed') {
-          this.setState({ status: 'error', joined: false, message: 'Voice connection failed. Rejoin voice.' });
+          void this.fail('Voice connection failed. Rejoin voice.');
         }
       });
       this.subscriber.addEventListener('connectionstatechange', () => {
         if (this.closed) return;
         if (this.subscriber?.connectionState === 'failed') {
-          this.setState({ status: 'error', joined: false, message: 'Voice receive connection failed. Rejoin voice.' });
+          void this.fail('Voice receive connection failed. Rejoin voice.');
         }
       });
 
@@ -442,6 +447,18 @@ export class RoomVoiceChat {
     this.subscriberSessionId = '';
     this.closed = false;
     this.syncInFlight = false;
+  }
+
+  private async fail(message: string): Promise<void> {
+    if (this.closed) return;
+    await this.cleanup(true);
+    this.setState({
+      status: 'error',
+      joined: false,
+      muted: false,
+      participants: 0,
+      message,
+    });
   }
 
   private setState(patch: Partial<VoiceChatState>): void {
