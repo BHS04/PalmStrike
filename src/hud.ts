@@ -548,7 +548,7 @@ export class GameHUD {
       </main>
 
       <footer class="ps-title-footer">
-        <p class="ps-control-hint"><strong>KEYBOARD</strong> &nbsp; J/K Strike &middot; H Heavy &middot; Q/E Dodge &middot; L Block &middot; G Guard &middot; Space Special</p>
+        <p class="ps-control-hint"><strong>P1</strong> &nbsp; J/K Strike &middot; H Heavy &middot; Q/E Dodge &middot; L Block &middot; G Guard &middot; Space Special <span class="ps-local-p2-hint"><strong>P2</strong> &nbsp; U/I/O &middot; ,/. Dodge &middot; P/; Block &middot; Enter Special</span></p>
         <span class="ps-footer-note">CAMERA &middot; KEYBOARD &middot; TOUCH</span>
       </footer>
     `;
@@ -566,6 +566,25 @@ export class GameHUD {
       const id = tabBtn.dataset.hubTab as 'battle' | 'loadout' | 'online';
       this.titleTabBtns.set(id, tabBtn);
       tabBtn.addEventListener('click', () => this.switchTitleTab(id));
+      tabBtn.addEventListener('keydown', (event: KeyboardEvent) => {
+        const order = ['battle', 'loadout', 'online'] as const;
+        const currentIndex = order.indexOf(id);
+        const nextIndex =
+          event.key === 'ArrowRight'
+            ? (currentIndex + 1) % order.length
+            : event.key === 'ArrowLeft'
+              ? (currentIndex - 1 + order.length) % order.length
+              : event.key === 'Home'
+                ? 0
+                : event.key === 'End'
+                  ? order.length - 1
+                  : -1;
+        if (nextIndex < 0) return;
+        event.preventDefault();
+        const nextTab = order[nextIndex];
+        this.switchTitleTab(nextTab);
+        this.titleTabBtns.get(nextTab)?.focus();
+      });
     });
     this.titleEl.querySelectorAll<HTMLDivElement>('[data-hub-pane]').forEach((pane) => {
       const id = pane.dataset.hubPane as 'battle' | 'loadout' | 'online';
