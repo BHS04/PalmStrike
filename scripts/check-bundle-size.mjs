@@ -27,10 +27,10 @@ function kb(bytes) {
   return (bytes / 1024).toFixed(1);
 }
 
-const entryName = requiredChunk(/^index-.*\\.js$/, 'application entry');
-const engineName = requiredChunk(/^engine-vendor-.*\\.js$/, '3D engine vendor');
-requiredChunk(/^gestureEngine-.*\\.js$/, 'deferred gesture engine');
-requiredChunk(/^vrmAvatar-.*\\.js$/, 'deferred VRM avatar');
+const entryName = requiredChunk(/^index-.*[.]js$/, 'application entry');
+const engineName = requiredChunk(/^engine-vendor-.*[.]js$/, '3D engine vendor');
+requiredChunk(/^gestureEngine-.*[.]js$/, 'deferred gesture engine');
+requiredChunk(/^vrmAvatar-.*[.]js$/, 'deferred VRM avatar');
 
 const [entry, engine] = await Promise.all([measure(entryName), measure(engineName)]);
 
