@@ -76,11 +76,9 @@ import {
 } from './dailyTrial.ts';
 import { InputHub } from './input/inputHub.ts';
 import {
-  HardwareBridgeProvider,
   KeyboardTouchProvider,
   PhoneGyroProvider,
   WebcamHandProvider,
-  WebXRControllerProvider,
 } from './input/providers.ts';
 import { MAX_ROOM_PLAYERS, MultiplayerManager, NetMessage } from './multiplayer.ts';
 import { GAME_PACKS, GamePackId } from './platform/gamePack.ts';
@@ -162,8 +160,6 @@ class PalmStrikeScript extends xb.Script {
   private webcamProvider!: WebcamHandProvider;
   private keyTouchProvider!: KeyboardTouchProvider;
   private gyroProvider!: PhoneGyroProvider;
-  private xrInputProvider!: WebXRControllerProvider;
-  private hwBridgeProvider!: HardwareBridgeProvider;
   private p2CustomVrm: VrmAvatarController | null = null;
   private p2PinnedCustomVrm = false;
   private vrmStore = new VrmPersistenceStore();
@@ -429,13 +425,8 @@ class PalmStrikeScript extends xb.Script {
     this.webcamProvider = new WebcamHandProvider(this.gesture);
     this.keyTouchProvider = new KeyboardTouchProvider();
     this.gyroProvider = new PhoneGyroProvider();
-    this.xrInputProvider = new WebXRControllerProvider();
-    this.hwBridgeProvider = new HardwareBridgeProvider();
+    // PalmStrike combat is gesture-only. Other provider adapters stay inactive.
     this.inputHub.register(this.webcamProvider);
-    this.inputHub.register(this.keyTouchProvider);
-    this.inputHub.register(this.gyroProvider);
-    this.inputHub.register(this.xrInputProvider);
-    this.inputHub.register(this.hwBridgeProvider);
 
     // Authoritative multi-room server client (1v1, 4v4 Team Battle up to 8 players, Battle Royale, Spectators)
     this.authClient = new AuthoritativeRoomClient(
@@ -941,13 +932,8 @@ class PalmStrikeScript extends xb.Script {
     }
   }
 
-  // XR Pinch parity for desktop click or headset pinch
-  onSelectEnd() {
-    if (this.phase === GamePhase.PLAYING || this.phase === GamePhase.TRAINING) {
-      this.sound.unlock();
-      this.queuePlayerAttack(Math.random() < 0.5 ? MoveType.LEFT_PUNCH : MoveType.RIGHT_PUNCH);
-    }
-  }
+  // XR, pointer, keyboard, and touch actions do not control combat.
+  onSelectEnd() {}
 
   private loadArena(id: ArenaId): void {
     if (this.arena) {
@@ -1316,24 +1302,6 @@ class PalmStrikeScript extends xb.Script {
           this.hud.closeTutorial();
           return;
         }
-        this.sound.unlock();
-        if (code === 'KeyJ') {
-          this.playTutorialPreview(MoveType.LEFT_PUNCH);
-          this.hud.notifyTutorialMove(MoveType.LEFT_PUNCH);
-        } else if (code === 'KeyK') {
-          this.playTutorialPreview(MoveType.RIGHT_PUNCH);
-          this.hud.notifyTutorialMove(MoveType.RIGHT_PUNCH);
-        } else if (code === 'KeyL') {
-          this.playTutorialPreview(MoveType.BLOCK);
-          this.hud.notifyTutorialMove(MoveType.BLOCK);
-        } else if (code === 'KeyG') {
-          this.playTutorialPreview(MoveType.STRONG_GUARD);
-          this.hud.notifyTutorialMove(MoveType.STRONG_GUARD);
-        } else if (code === 'Space') {
-          e.preventDefault();
-          this.playTutorialPreview(MoveType.SPECIAL);
-          this.hud.notifyTutorialMove(MoveType.SPECIAL);
-        }
         return;
       }
       if (code === 'Enter' || code === 'Space') {
@@ -1399,58 +1367,12 @@ class PalmStrikeScript extends xb.Script {
 
     this.sound.unlock();
 
-    // Player 1 actions routed through Universal InputHub -> KeyboardTouchProvider
-    if (code === 'KeyJ') {
-      this.keyTouchProvider.pushAction(MoveType.LEFT_PUNCH, true);
-    } else if (code === 'KeyK') {
-      this.keyTouchProvider.pushAction(MoveType.RIGHT_PUNCH, true);
-    } else if (code === 'KeyH') {
-      this.keyTouchProvider.pushAction(MoveType.HEAVY_STRIKE, true);
-    } else if (code === 'KeyQ') {
-      this.keyTouchProvider.pushAction(MoveType.DODGE_LEFT, true);
-    } else if (code === 'KeyE') {
-      this.keyTouchProvider.pushAction(MoveType.DODGE_RIGHT, true);
-    } else if (code === 'Space') {
-      e.preventDefault();
-      this.keyTouchProvider.pushAction(MoveType.SPECIAL, true);
-    }
-
-    // Player 2 local keyboard versus controls
-    if (this.mode === 'versus' && this.phase === GamePhase.PLAYING) {
-      if (code === 'KeyU' || code === 'Numpad1') {
-        this.queueP2Attack(MoveType.LEFT_PUNCH);
-      } else if (code === 'KeyI' || code === 'Numpad2') {
-        this.queueP2Attack(MoveType.RIGHT_PUNCH);
-      } else if (code === 'KeyO' || code === 'Numpad3') {
-        this.queueP2Attack(MoveType.HEAVY_STRIKE);
-      } else if (code === 'Comma') {
-        this.queueP2Attack(MoveType.DODGE_LEFT);
-      } else if (code === 'Period') {
-        this.queueP2Attack(MoveType.DODGE_RIGHT);
-      } else if (code === 'KeyP' || code === 'Numpad4') {
-        if (!this.enemyHeldBlock) {
-          this.sound.playGuardRaise(false);
-          this.p2ParryTimer = PARRY_WINDOW_SEC;
-        }
-        this.enemyHeldBlock = true;
-      } else if (code === 'Semicolon' || code === 'Numpad5') {
-        if (!this.enemyHeldStrongGuard) {
-          this.sound.playGuardRaise(true);
-          this.p2ParryTimer = PARRY_WINDOW_SEC;
-        }
-        this.enemyHeldStrongGuard = true;
-      } else if (code === 'Enter') {
-        e.preventDefault();
-        this.queueP2Attack(MoveType.SPECIAL);
-      }
-    }
+    // Combat moves are emitted only by WebcamHandProvider gestures.
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
     this.heldKeys.delete(e.code);
     this.keyTouchProvider?.setKeyState(e.code, false);
-    if (e.code === 'KeyP' || e.code === 'Numpad4') this.enemyHeldBlock = false;
-    if (e.code === 'Semicolon' || e.code === 'Numpad5') this.enemyHeldStrongGuard = false;
   }
 
   private handleBlur(): void {
