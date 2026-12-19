@@ -2055,6 +2055,7 @@ export class GameHUD {
     const canUseVoice =
       snap.mode === 'server_arena' &&
       snap.serverRoom?.connected === true &&
+      snap.serverRoom.phase === 'fighting' &&
       snap.serverRoom.selfTeam !== 'spectator' &&
       !isReplay;
     this.voiceControlEl.classList.toggle('hidden', !canUseVoice);
