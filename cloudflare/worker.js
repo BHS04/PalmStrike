@@ -1,0 +1,800 @@
+import { DurableObject } from "cloudflare:workers";
+
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const RING_RADIUS = 5.6;
+const PACK_TUNING = {
+  hand_combat: { dmg: 1, range: 1, speed: 1, chi: 1 },
+  sword_duel: { dmg: 1.12, range: 1.28, speed: 0.96, chi: 1.05 },
+  wrestling_brawl: { dmg: 1.22, range: 0.95, speed: 0.92, chi: 1.15 },
+  sorcery_clash: { dmg: 0.96, range: 1.45, speed: 1.08, chi: 1.35 },
+};
+const MOVE_SPECS = {
+  left_punch: { dmg: 9, range: 1.75, dur: 0.34, chi: 10 },
+  right_punch: { dmg: 12, range: 1.85, dur: 0.4, chi: 14 },
+  heavy_strike: { dmg: 20, range: 2, dur: 0.62, chi: 18, guardBreak: true },
+  special: { dmg: 28, range: 2.5, dur: 0.72, chi: 0, guardBreak: true },
+  dodge_left: { dmg: 0, range: 0, dur: 0.34, chi: 0 },
+  dodge_right: { dmg: 0, range: 0, dur: 0.34, chi: 0 },
+};
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function makeCode() {
+  let code = "";
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  for (const byte of bytes) code += CODE_CHARS[byte % CODE_CHARS.length];
+  return code;
+}
+
+function validMode(value) {
+  return value === "1v1" || value === "4v4" || value === "royale";
+}
+function validPack(value) {
+  return value === "hand_combat" || value === "sword_duel" ||
+    value === "wrestling_brawl" || value === "sorcery_clash";
+}
+function maxFighters(mode) {
+  return mode === "1v1" ? 2 : 8;
+}
+function safeName(value) {
+  if (typeof value !== "string") return "Fighter";
+  const name = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return name ? name.slice(0, 18) : "Fighter";
+}
+function safeStyle(value) {
+  return typeof value === "string" && /^[a-z0-9_-]{1,24}$/i.test(value) ? value : "boxing";
+}
+function makeRoom(code, mode, gamePack, hostId) {
+  return {
+    code,
+    mode,
+    gamePack,
+    phase: "lobby",
+    hostId,
+    roundTimer: mode === "1v1" ? 99 : 120,
+    redScore: 0,
+    blueScore: 0,
+    winnerText: "",
+    nextEventId: 1,
+    fighters: new Map(),
+    clients: new Map(),
+    events: [],
+  };
+}
+function pickTeam(room) {
+  if (room.mode === "royale") return "ffa";
+  let red = 0;
+  let blue = 0;
+  for (const fighter of room.fighters.values()) {
+    if (fighter.team === "red") red++;
+    else if (fighter.team === "blue") blue++;
+  }
+  return red <= blue ? "red" : "blue";
+}
+function assignSpawns(room) {
+  const reds = [];
+  const blues = [];
+  const ffas = [];
+  for (const fighter of room.fighters.values()) {
+    if (fighter.team === "red") reds.push(fighter);
+    else if (fighter.team === "blue") blues.push(fighter);
+    else ffas.push(fighter);
+  }
+  reds.forEach((fighter, index) => {
+    fighter.x = (index - (reds.length - 1) * 0.5) * 1.35;
+    fighter.z = 0.9;
+    fighter.yaw = Math.PI;
+  });
+  blues.forEach((fighter, index) => {
+    fighter.x = (index - (blues.length - 1) * 0.5) * 1.35;
+    fighter.z = -0.9;
+    fighter.yaw = 0;
+  });
+  ffas.forEach((fighter, index) => {
+    const angle = (index / Math.max(1, ffas.length)) * Math.PI * 2;
+    fighter.x = Math.sin(angle) * 2.05;
+    fighter.z = Math.cos(angle) * 2.05;
+    fighter.yaw = Math.atan2(-fighter.x, -fighter.z);
+  });
+}
+function makeFighter(conn, team) {
+  return {
+    id: conn.id,
+    name: conn.name,
+    styleId: conn.styleId,
+    team,
+    x: 0,
+    z: 0,
+    yaw: 0,
+    hp: 100,
+    maxHp: 100,
+    chi: 30,
+    guard: 0,
+    move: "none",
+    moveTimer: 0,
+    moveDur: 0,
+    hitDone: false,
+    blocking: false,
+    strongGuard: false,
+    parryTimer: 0,
+    dodgeTimer: 0,
+    hitstunTimer: 0,
+    respawnTimer: 0,
+    ko: false,
+    kills: 0,
+    deaths: 0,
+    inputX: 0,
+    inputZ: 0,
+  };
+}
+function resetFighter(fighter) {
+  fighter.hp = 100;
+  fighter.maxHp = 100;
+  fighter.chi = 30;
+  fighter.guard = 0;
+  fighter.move = "none";
+  fighter.moveTimer = 0;
+  fighter.moveDur = 0;
+  fighter.hitDone = false;
+  fighter.blocking = false;
+  fighter.strongGuard = false;
+  fighter.parryTimer = 0;
+  fighter.dodgeTimer = 0;
+  fighter.hitstunTimer = 0;
+  fighter.respawnTimer = 0;
+  fighter.ko = false;
+  fighter.kills = 0;
+  fighter.deaths = 0;
+  fighter.inputX = 0;
+  fighter.inputZ = 0;
+}
+function pushEvent(room, event) {
+  room.events.push({ ...event, id: room.nextEventId++, ttl: 1.5 });
+  if (room.events.length > 24) room.events.splice(0, room.events.length - 24);
+}
+function roomSummary(room) {
+  let spectators = 0;
+  for (const conn of room.clients.values()) if (conn.spectator) spectators++;
+  return {
+    code: room.code,
+    mode: room.mode,
+    gamePack: room.gamePack,
+    players: room.fighters.size,
+    maxPlayers: maxFighters(room.mode),
+    spectators,
+    phase: room.phase,
+  };
+}
+function serializeRoom(room) {
+  return {
+    code: room.code,
+    mode: room.mode,
+    gamePack: room.gamePack,
+    phase: room.phase,
+    hostId: room.hostId,
+    roundTimer: room.roundTimer,
+    redScore: room.redScore,
+    blueScore: room.blueScore,
+    winnerText: room.winnerText,
+    nextEventId: room.nextEventId,
+    fighters: Array.from(room.fighters.values()),
+    events: room.events,
+  };
+}
+function restoreRoom(data) {
+  return {
+    ...data,
+    fighters: new Map((data.fighters || []).map((fighter) => [fighter.id, fighter])),
+    clients: new Map(),
+    events: Array.isArray(data.events) ? data.events : [],
+  };
+}
+function broadcastRoom(room) {
+  let spectators = 0;
+  for (const conn of room.clients.values()) if (conn.spectator) spectators++;
+  const payload = JSON.stringify({
+    type: "room_state",
+    roomCode: room.code,
+    mode: room.mode,
+    gamePack: room.gamePack,
+    phase: room.phase,
+    hostId: room.hostId,
+    roundTimer: Number(room.roundTimer.toFixed(1)),
+    redScore: room.redScore,
+    blueScore: room.blueScore,
+    winnerText: room.winnerText,
+    maxPlayers: maxFighters(room.mode),
+    spectatorCount: spectators,
+    fighters: Array.from(room.fighters.values()).map((fighter) => ({
+      id: fighter.id,
+      name: fighter.name,
+      styleId: fighter.styleId,
+      team: fighter.team,
+      x: Number(fighter.x.toFixed(3)),
+      z: Number(fighter.z.toFixed(3)),
+      yaw: Number(fighter.yaw.toFixed(3)),
+      hp: Math.round(fighter.hp),
+      maxHp: fighter.maxHp,
+      chi: Math.round(fighter.chi),
+      guard: Math.round(fighter.guard),
+      move: fighter.move,
+      moveProgress: fighter.moveDur > 0 ? Number(Math.min(1, fighter.moveTimer / fighter.moveDur).toFixed(2)) : 0,
+      blocking: fighter.blocking,
+      strongGuard: fighter.strongGuard,
+      dodging: fighter.dodgeTimer > 0,
+      hitstun: fighter.hitstunTimer > 0,
+      ko: fighter.ko,
+      kills: fighter.kills,
+      deaths: fighter.deaths,
+    })),
+    events: room.events.map(({ ttl: _ttl, ...event }) => event),
+  });
+  for (const conn of room.clients.values()) {
+    if (conn.ws.readyState === WebSocket.OPEN) {
+      try { conn.ws.send(payload); } catch { /* The close handler removes dead sockets. */ }
+    }
+  }
+}
+function resolveHit(room, attacker, pack) {
+  const spec = MOVE_SPECS[attacker.move];
+  if (!spec || spec.dmg <= 0) return;
+  const maxRange = spec.range * pack.range + 0.35;
+  for (const target of room.fighters.values()) {
+    if (target.id === attacker.id || target.ko) continue;
+    if (room.mode !== "royale" && target.team === attacker.team) continue;
+    const dx = target.x - attacker.x;
+    const dz = target.z - attacker.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance > maxRange) continue;
+    if (distance > 0.2) {
+      const dot = (dx / distance) * Math.sin(attacker.yaw) + (dz / distance) * Math.cos(attacker.yaw);
+      if (dot < 0.25 && attacker.move !== "special") continue;
+    }
+    if (target.dodgeTimer > 0) {
+      target.chi = Math.min(100, target.chi + 14);
+      pushEvent(room, { kind: "slip", x: target.x, z: target.z, text: "SLIP!", targetId: target.id, attackerId: attacker.id });
+      continue;
+    }
+    const blocking = target.blocking || target.strongGuard;
+    if (blocking && target.parryTimer > 0 && attacker.move !== "special") {
+      target.parryTimer = 0;
+      target.chi = Math.min(100, target.chi + 22);
+      attacker.hitstunTimer = 0.5;
+      attacker.move = "none";
+      pushEvent(room, { kind: "parry", x: target.x, z: target.z, text: "PARRY!", targetId: target.id, attackerId: attacker.id });
+      continue;
+    }
+    const guardBroken = blocking && !!spec.guardBreak && !target.strongGuard;
+    if (blocking && !guardBroken) {
+      const chip = Math.max(1, Math.round(spec.dmg * pack.dmg * (target.strongGuard ? 0.14 : 0.28)));
+      target.guard = Math.min(100, target.guard + (attacker.move === "heavy_strike" ? 35 : 18));
+      if (target.guard >= 100) {
+        target.guard = 0;
+        target.hitstunTimer = 0.72;
+        target.blocking = false;
+        target.strongGuard = false;
+        pushEvent(room, { kind: "break", x: target.x, z: target.z, text: "CRUSH!", targetId: target.id, attackerId: attacker.id });
+      } else {
+        target.hp = Math.max(1, target.hp - chip);
+        attacker.chi = Math.min(100, attacker.chi + 5 * pack.chi);
+        pushEvent(room, { kind: "block", x: target.x, z: target.z, text: "-" + chip, targetId: target.id, attackerId: attacker.id });
+      }
+      continue;
+    }
+    const damage = Math.round(spec.dmg * pack.dmg * (guardBroken ? 1.18 : 1));
+    target.hp = Math.max(0, target.hp - damage);
+    target.hitstunTimer = guardBroken ? 0.52 : 0.24;
+    target.move = "none";
+    attacker.chi = Math.min(100, attacker.chi + spec.chi * pack.chi);
+    if (distance > 0.05) {
+      const push = attacker.move === "special" ? 0.65 : 0.28;
+      target.x += (dx / distance) * push;
+      target.z += (dz / distance) * push;
+    }
+    pushEvent(room, { kind: guardBroken ? "break" : "hit", x: target.x, z: target.z, text: "-" + damage, targetId: target.id, attackerId: attacker.id });
+    if (target.hp <= 0) {
+      target.ko = true;
+      target.deaths += 1;
+      target.respawnTimer = 2.6;
+      attacker.kills += 1;
+      if (attacker.team === "red") room.redScore += 1;
+      else if (attacker.team === "blue") room.blueScore += 1;
+      pushEvent(room, { kind: "ko", x: target.x, z: target.z, text: "K.O.!", targetId: target.id, attackerId: attacker.id });
+    }
+  }
+}
+function stepRoom(room, dt) {
+  for (let index = room.events.length - 1; index >= 0; index--) {
+    room.events[index].ttl -= dt;
+    if (room.events[index].ttl <= 0) room.events.splice(index, 1);
+  }
+  if (room.phase !== "fighting") return;
+  room.roundTimer = Math.max(0, room.roundTimer - dt);
+  const pack = PACK_TUNING[room.gamePack] || PACK_TUNING.hand_combat;
+  const fighters = Array.from(room.fighters.values());
+  for (const fighter of fighters) {
+    fighter.parryTimer = Math.max(0, fighter.parryTimer - dt);
+    fighter.dodgeTimer = Math.max(0, fighter.dodgeTimer - dt);
+    fighter.hitstunTimer = Math.max(0, fighter.hitstunTimer - dt);
+    if (!fighter.blocking && !fighter.strongGuard && fighter.guard > 0) fighter.guard = Math.max(0, fighter.guard - dt * 15);
+    if (fighter.ko) {
+      if (room.mode !== "royale" && fighter.respawnTimer > 0) {
+        fighter.respawnTimer -= dt;
+        if (fighter.respawnTimer <= 0) {
+          fighter.ko = false;
+          fighter.hp = fighter.maxHp;
+          fighter.guard = 0;
+          fighter.chi = Math.min(100, fighter.chi + 20);
+          fighter.x = (Math.random() - 0.5) * 0.8;
+          fighter.z = fighter.team === "red" ? 0.9 : fighter.team === "blue" ? -0.9 : 0;
+        }
+      }
+      continue;
+    }
+    let nearest = null;
+    let bestDistance = Infinity;
+    for (const other of fighters) {
+      if (other.id === fighter.id || other.ko) continue;
+      if (room.mode !== "royale" && other.team === fighter.team) continue;
+      const dx = other.x - fighter.x;
+      const dz = other.z - fighter.z;
+      const distanceSquared = dx * dx + dz * dz;
+      if (distanceSquared < bestDistance) {
+        bestDistance = distanceSquared;
+        nearest = other;
+      }
+    }
+    if (nearest) fighter.yaw = Math.atan2(nearest.x - fighter.x, nearest.z - fighter.z);
+    const speed = fighter.hitstunTimer > 0 ? 0 :
+      fighter.move !== "none" || fighter.blocking || fighter.strongGuard ? 0.9 : 3.1 * pack.speed;
+    if (speed > 0 && (fighter.inputX !== 0 || fighter.inputZ !== 0)) {
+      const forwardX = Math.sin(fighter.yaw);
+      const forwardZ = Math.cos(fighter.yaw);
+      const rightX = -forwardZ;
+      const rightZ = forwardX;
+      fighter.x += (forwardX * fighter.inputZ + rightX * fighter.inputX) * speed * dt;
+      fighter.z += (forwardZ * fighter.inputZ + rightZ * fighter.inputX) * speed * dt;
+    }
+    const ringDistance = Math.hypot(fighter.x, fighter.z);
+    if (ringDistance > RING_RADIUS) {
+      fighter.x = (fighter.x / ringDistance) * RING_RADIUS;
+      fighter.z = (fighter.z / ringDistance) * RING_RADIUS;
+    }
+    if (fighter.move !== "none") {
+      fighter.moveTimer += dt;
+      const progress = fighter.moveDur > 0 ? fighter.moveTimer / fighter.moveDur : 1;
+      if (!fighter.hitDone && progress >= 0.36) {
+        fighter.hitDone = true;
+        resolveHit(room, fighter, pack);
+      }
+      if (fighter.moveTimer >= fighter.moveDur) {
+        fighter.move = "none";
+        fighter.moveTimer = 0;
+        fighter.moveDur = 0;
+      }
+    }
+  }
+  for (let i = 0; i < fighters.length; i++) {
+    const a = fighters[i];
+    if (a.ko) continue;
+    for (let j = i + 1; j < fighters.length; j++) {
+      const b = fighters[j];
+      if (b.ko) continue;
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance > 0.001 && distance < 0.95) {
+        const push = (0.95 - distance) * 0.5;
+        const nx = dx / distance;
+        const nz = dz / distance;
+        a.x -= nx * push;
+        a.z -= nz * push;
+        b.x += nx * push;
+        b.z += nz * push;
+      }
+    }
+  }
+  const targetScore = room.mode === "1v1" ? 2 : 8;
+  if (room.mode === "royale") {
+    const alive = fighters.filter((fighter) => !fighter.ko);
+    if (fighters.length >= 2 && alive.length <= 1) {
+      room.phase = "ended";
+      room.winnerText = alive[0] ? alive[0].name.toUpperCase() + " WINS ROYALE!" : "DRAW MATCH!";
+    } else if (room.roundTimer <= 0) {
+      const sorted = [...fighters].sort((a, b) => b.kills - a.kills || b.hp - a.hp);
+      room.phase = "ended";
+      room.winnerText = sorted[0] ? sorted[0].name.toUpperCase() + " TOPS ROYALE!" : "TIME UP!";
+    }
+  } else if (room.redScore >= targetScore) {
+    room.phase = "ended";
+    room.winnerText = room.mode === "1v1" ? "TEAM RED WINS!" : "TEAM RED VICTORY!";
+  } else if (room.blueScore >= targetScore) {
+    room.phase = "ended";
+    room.winnerText = room.mode === "1v1" ? "TEAM BLUE WINS!" : "TEAM BLUE VICTORY!";
+  } else if (room.roundTimer <= 0) {
+    room.phase = "ended";
+    room.winnerText = room.redScore > room.blueScore ? "TEAM RED VICTORY!" :
+      room.blueScore > room.redScore ? "TEAM BLUE VICTORY!" : "DRAW MATCH!";
+  }
+}
+
+export class RoomHub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
+    this.room = null;
+    this.tickTimer = null;
+    this.lastTickAt = 0;
+    this.lastPersistAt = 0;
+    this.ready = ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_state (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS room_directory (code TEXT PRIMARY KEY, mode TEXT NOT NULL, game_pack TEXT NOT NULL, players INTEGER NOT NULL, max_players INTEGER NOT NULL, spectators INTEGER NOT NULL, phase TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      const row = ctx.storage.sql.exec("SELECT data FROM room_state WHERE id = ?", "room").toArray()[0];
+      if (row && typeof row.data === "string") {
+        try {
+          this.room = restoreRoom(JSON.parse(row.data));
+          // Standard WebSockets close if a Worker instance is evicted. Reopen the room
+          // as a clean lobby rather than leaving disconnected fighters occupying slots.
+          this.room.phase = "lobby";
+          this.room.hostId = "";
+          this.room.fighters.clear();
+          this.room.clients.clear();
+          this.room.events = [];
+          this.room.winnerText = "";
+        } catch {
+          this.room = null;
+        }
+      }
+    });
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/_directory/")) return this.directoryFetch(request, url);
+    if (url.pathname !== "/ws/arena" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return json({ error: "Not found" }, 404);
+    }
+    const action = url.searchParams.get("action");
+    const requestedCode = (url.searchParams.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+    const mode = validMode(url.searchParams.get("mode")) ? url.searchParams.get("mode") : "4v4";
+    const gamePack = validPack(url.searchParams.get("gamePack")) ? url.searchParams.get("gamePack") : "hand_combat";
+    const name = safeName(url.searchParams.get("name"));
+    const styleId = safeStyle(url.searchParams.get("styleId"));
+    const spectate = url.searchParams.get("spectate") === "1";
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    server.accept();
+
+    if (action !== "create" && action !== "join") {
+      server.send(JSON.stringify({ type: "error", message: "Invalid room action." }));
+      server.close(1008, "Invalid room action");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (action === "join" && !/^[A-Z0-9]{6}$/.test(requestedCode)) {
+      server.send(JSON.stringify({ type: "error", message: "Enter a valid six-character room code." }));
+      server.close(1008, "Invalid room code");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const code = action === "create" ? requestedCode : requestedCode;
+    if (action === "create") {
+      if (this.room && this.room.clients.size > 0) {
+        server.send(JSON.stringify({ type: "error", message: "Room code collision. Please create the room again." }));
+        server.close(1013, "Room code collision");
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      this.room = makeRoom(code, mode, gamePack, "");
+    } else if (!this.room) {
+      server.send(JSON.stringify({ type: "error", message: "Room " + (code || "?") + " not found." }));
+      server.close(1008, "Room not found");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const conn = {
+      id: "p_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
+      ws: server,
+      spectator: false,
+      name,
+      styleId,
+      messageWindowStartedAt: Date.now(),
+      messageCount: 0,
+    };
+    const room = this.room;
+    const full = room.fighters.size >= maxFighters(room.mode);
+    conn.spectator = spectate || full || room.phase === "fighting";
+    room.clients.set(conn.id, conn);
+
+    let team = "spectator";
+    if (!conn.spectator) {
+      if (!room.hostId) room.hostId = conn.id;
+      team = pickTeam(room);
+      room.fighters.set(conn.id, makeFighter(conn, team));
+      if (room.phase !== "fighting") assignSpawns(room);
+    }
+    if (!room.hostId) room.hostId = conn.id;
+
+    server.addEventListener("message", (event) => {
+      const raw = typeof event.data === "string" ? event.data :
+        event.data instanceof ArrayBuffer ? new TextDecoder().decode(event.data) : "";
+      void this.handleMessage(conn, raw);
+    });
+    server.addEventListener("close", () => { void this.detachClient(conn); });
+    server.addEventListener("error", () => { void this.detachClient(conn); });
+
+    server.send(JSON.stringify({ type: "joined", selfId: conn.id, roomCode: room.code, team }));
+    broadcastRoom(room);
+    await this.persistRoom();
+    await this.updateDirectory();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async directoryFetch(request, url) {
+    if (url.pathname === "/_directory/list" && request.method === "GET") {
+      this.ctx.storage.sql.exec("DELETE FROM room_directory WHERE updated_at < ?", Date.now() - 2 * 60 * 60 * 1000);
+      const rows = this.ctx.storage.sql.exec("SELECT code, mode, game_pack AS gamePack, players, max_players AS maxPlayers, spectators, phase FROM room_directory ORDER BY updated_at DESC LIMIT 100").toArray();
+      return json({ rooms: rows });
+    }
+    if (url.pathname === "/_directory/upsert" && request.method === "POST") {
+      const summary = await request.json();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO room_directory (code, mode, game_pack, players, max_players, spectators, phase, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET mode=excluded.mode, game_pack=excluded.game_pack, players=excluded.players, max_players=excluded.max_players, spectators=excluded.spectators, phase=excluded.phase, updated_at=excluded.updated_at",
+        summary.code, summary.mode, summary.gamePack, summary.players, summary.maxPlayers, summary.spectators, summary.phase, Date.now(),
+      );
+      return json({ ok: true });
+    }
+    if (url.pathname === "/_directory/delete" && request.method === "POST") {
+      const body = await request.json();
+      this.ctx.storage.sql.exec("DELETE FROM room_directory WHERE code = ?", String(body.code || ""));
+      return json({ ok: true });
+    }
+    return json({ error: "Not found" }, 404);
+  }
+
+  async updateDirectory() {
+    if (!this.room) return;
+    const directory = this.env.ROOMS.getByName("__directory__");
+    await directory.fetch(new Request("https://internal/_directory/upsert", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(roomSummary(this.room)),
+    }));
+  }
+
+  async removeFromDirectory(code) {
+    const directory = this.env.ROOMS.getByName("__directory__");
+    await directory.fetch(new Request("https://internal/_directory/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    }));
+  }
+
+  async persistRoom() {
+    if (!this.room) {
+      this.ctx.storage.sql.exec("DELETE FROM room_state WHERE id = ?", "room");
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO room_state (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+      "room",
+      JSON.stringify(serializeRoom(this.room)),
+    );
+  }
+
+  async detachClient(conn) {
+    const room = this.room;
+    if (!room || !room.clients.has(conn.id)) return;
+    room.clients.delete(conn.id);
+    room.fighters.delete(conn.id);
+    if (room.clients.size === 0) {
+      const code = room.code;
+      this.room = null;
+      if (this.tickTimer !== null) clearInterval(this.tickTimer);
+      this.tickTimer = null;
+      await this.persistRoom();
+      await this.removeFromDirectory(code);
+      return;
+    }
+    if (room.hostId === conn.id) {
+      const next = room.clients.values().next().value;
+      room.hostId = next ? next.id : "";
+      if (!room.hostId) {
+        const fighter = room.fighters.values().next().value;
+        room.hostId = fighter ? fighter.id : "";
+      }
+    }
+    await this.persistRoom();
+    await this.updateDirectory();
+    broadcastRoom(room);
+  }
+
+  async handleMessage(conn, raw) {
+    if (raw.length > 16 * 1024) {
+      try { conn.ws.close(1009, "Message too large"); } catch { /* ignored */ }
+      await this.detachClient(conn);
+      return;
+    }
+    const now = Date.now();
+    if (now - conn.messageWindowStartedAt >= 1000) {
+      conn.messageWindowStartedAt = now;
+      conn.messageCount = 0;
+    }
+    conn.messageCount++;
+    if (conn.messageCount > 90) {
+      try { conn.ws.close(1008, "Message rate limit exceeded"); } catch { /* ignored */ }
+      await this.detachClient(conn);
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (msg.type === "ping") {
+      conn.ws.send(JSON.stringify({ type: "pong", ts: msg.ts }));
+      return;
+    }
+    const room = this.room;
+    if (!room || !room.clients.has(conn.id)) return;
+
+    if (msg.type === "room_config" && conn.id === room.hostId && room.phase === "lobby") {
+      if (validMode(msg.mode)) {
+        room.mode = msg.mode;
+        for (const fighter of room.fighters.values()) fighter.team = pickTeam(room);
+        assignSpawns(room);
+      }
+      if (validPack(msg.gamePack)) room.gamePack = msg.gamePack;
+      broadcastRoom(room);
+      await this.persistRoom();
+      await this.updateDirectory();
+      return;
+    }
+    if (msg.type === "switch_team" && !conn.spectator && room.phase === "lobby") {
+      const fighter = room.fighters.get(conn.id);
+      if (fighter && (msg.team === "red" || msg.team === "blue")) {
+        fighter.team = msg.team;
+        assignSpawns(room);
+        broadcastRoom(room);
+        await this.persistRoom();
+      }
+      return;
+    }
+    if (msg.type === "start_match" && conn.id === room.hostId && room.phase === "lobby") {
+      if (room.fighters.size < 2) {
+        conn.ws.send(JSON.stringify({ type: "error", message: "At least two fighters must join before the match can start." }));
+        return;
+      }
+      room.phase = "fighting";
+      room.redScore = 0;
+      room.blueScore = 0;
+      room.winnerText = "";
+      room.roundTimer = room.mode === "1v1" ? 99 : 120;
+      room.events = [];
+      for (const fighter of room.fighters.values()) resetFighter(fighter);
+      assignSpawns(room);
+      this.startSimulation();
+      broadcastRoom(room);
+      await this.persistRoom();
+      await this.updateDirectory();
+      return;
+    }
+    if (msg.type === "input" && !conn.spectator && room.phase === "fighting") {
+      const fighter = room.fighters.get(conn.id);
+      if (!fighter || fighter.ko) return;
+      const moveX = typeof msg.moveX === "number" && Number.isFinite(msg.moveX) ? msg.moveX : 0;
+      const moveZ = typeof msg.moveZ === "number" && Number.isFinite(msg.moveZ) ? msg.moveZ : 0;
+      fighter.inputX = Math.max(-1, Math.min(1, moveX));
+      fighter.inputZ = Math.max(-1, Math.min(1, moveZ));
+      const nextBlock = msg.blocking === true;
+      const nextGuard = msg.strongGuard === true;
+      if ((nextBlock && !fighter.blocking) || (nextGuard && !fighter.strongGuard)) fighter.parryTimer = 0.24;
+      fighter.blocking = nextBlock;
+      fighter.strongGuard = nextGuard;
+      const action = typeof msg.action === "string" ? msg.action : "none";
+      if (msg.pressed === true && action !== "none" && action !== "block" &&
+        action !== "strong_guard" && fighter.move === "none" && fighter.hitstunTimer <= 0) {
+        const spec = Object.hasOwn(MOVE_SPECS, action) ? MOVE_SPECS[action] : undefined;
+        if (!spec) return;
+        if (action === "special" && fighter.chi < 100) return;
+        if (action === "special") fighter.chi = 0;
+        const pack = PACK_TUNING[room.gamePack] || PACK_TUNING.hand_combat;
+        fighter.move = action;
+        fighter.moveTimer = 0;
+        fighter.moveDur = spec.dur / pack.speed;
+        fighter.hitDone = false;
+        if (action === "dodge_left" || action === "dodge_right") fighter.dodgeTimer = 0.34;
+      }
+    }
+  }
+
+  startSimulation() {
+    if (this.tickTimer !== null) clearInterval(this.tickTimer);
+    this.lastTickAt = Date.now();
+    this.lastPersistAt = this.lastTickAt;
+    this.tickTimer = setInterval(() => { void this.simulationTick(); }, 50);
+  }
+
+  async simulationTick() {
+    const room = this.room;
+    if (!room || room.phase !== "fighting") {
+      if (this.tickTimer !== null) clearInterval(this.tickTimer);
+      this.tickTimer = null;
+      return;
+    }
+    const now = Date.now();
+    const dt = Math.max(0.001, Math.min(0.1, (now - this.lastTickAt) / 1000));
+    this.lastTickAt = now;
+    stepRoom(room, dt);
+    broadcastRoom(room);
+    if (room.phase !== "fighting") {
+      if (this.tickTimer !== null) clearInterval(this.tickTimer);
+      this.tickTimer = null;
+      await this.persistRoom();
+      await this.updateDirectory();
+      return;
+    }
+    if (now - this.lastPersistAt >= 1000) {
+      this.lastPersistAt = now;
+      await this.persistRoom();
+      await this.updateDirectory();
+    }
+  }
+}
+
+function addCors(request, response) {
+  const headers = new Headers(response.headers);
+  headers.set("access-control-allow-origin", "*");
+  headers.set("access-control-allow-methods", "GET, OPTIONS");
+  headers.set("access-control-allow-headers", "Content-Type");
+  headers.set("cache-control", "no-store");
+  return new Response(response.body, { status: response.status, headers });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-headers": "Content-Type",
+          "access-control-max-age": "86400",
+        },
+      });
+    }
+    if (url.pathname === "/api/health" && request.method === "GET") {
+      const directory = env.ROOMS.getByName("__directory__");
+      const response = await directory.fetch(new Request("https://internal/_directory/list"));
+      const data = await response.json();
+      return addCors(request, json({ ok: true, backend: "cloudflare-durable-objects", rooms: data.rooms.length }));
+    }
+    if (url.pathname === "/api/rooms" && request.method === "GET") {
+      const directory = env.ROOMS.getByName("__directory__");
+      return addCors(request, await directory.fetch(new Request("https://internal/_directory/list")));
+    }
+    if (url.pathname === "/ws/arena" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      let action = url.searchParams.get("action");
+      let code = "";
+      if (action === "create") {
+        code = makeCode();
+      } else if (action === "join") {
+        code = (url.searchParams.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+      } else {
+        return json({ error: "Invalid room action." }, 400);
+      }
+      if (action === "join" && !/^[A-Z0-9]{6}$/.test(code)) return json({ error: "Enter a valid six-character room code." }, 400);
+      url.searchParams.set("room", code);
+      const target = new Request(url.toString(), request);
+      return env.ROOMS.getByName(code).fetch(target);
+    }
+    return addCors(request, json({ error: "Not found" }, 404));
+  },
+};
