@@ -1415,7 +1415,7 @@ class PalmStrikeScript extends xb.Script {
   private releaseNetworkInput(): void {
     this.playerHeldBlock = false;
     this.playerHeldStrongGuard = false;
-    if (this.mode === 'server_arena' && this.authClient?.isConnected()) {
+    if (this.mode === 'server_arena' && this.authClient?.isConnected) {
       this.authClient.sendInput({
         moveX: 0,
         moveZ: 0,
