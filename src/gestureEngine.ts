@@ -32,7 +32,7 @@ const HAND_CONNECTIONS: Array<[number, number]> = [
 const MODEL_CDN =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 const WASM_CDN =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm';
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm';
 
 export class GestureEngine {
   private video: HTMLVideoElement;
@@ -147,7 +147,7 @@ export class GestureEngine {
     }
   }
 
-  public async start(): Promise<void> {
+  public async start(providedStream?: MediaStream): Promise<void> {
     if (this.status === 'active' || this.status === 'loading') return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.setStatus('unavailable', 'No Camera API');
@@ -157,14 +157,16 @@ export class GestureEngine {
     const gen = ++this.startGeneration;
     this.setStatus('loading', 'Starting Camera...');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 320 },
-          height: { ideal: 240 },
-          facingMode: 'user',
-        },
-        audio: false,
-      });
+      const stream =
+        providedStream ??
+        (await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            facingMode: 'user',
+          },
+          audio: false,
+        }));
       if (gen !== this.startGeneration) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -534,12 +536,13 @@ export class GestureEngine {
 
     // Hold both open palms apart to move. Shift the pair left/right and up/down
     // inside the camera frame; the center area is a neutral dead zone.
-    const bothPalms = !!leftLm && !!rightLm && leftOpen && rightOpen;
-    const palmCenterX = leftLm && rightLm && leftOpen && rightOpen
-      ? ((1 - leftLm[9].x) + (1 - rightLm[9].x)) * 0.5
+    const bothHandsTracked = !!leftLm && !!rightLm;
+    const bothPalms = bothHandsTracked && leftOpen && rightOpen;
+    const palmCenterX = bothHandsTracked
+      ? ((1 - leftLm![9].x) + (1 - rightLm![9].x)) * 0.5
       : 0.5;
-    const palmCenterY = leftLm && rightLm && leftOpen && rightOpen
-      ? (leftLm[9].y + rightLm[9].y) * 0.5
+    const palmCenterY = bothHandsTracked
+      ? (leftLm![9].y + rightLm![9].y) * 0.5
       : 0.56;
     const toMovementAxis = (offset: number): number => {
       const deadzone = 0.1;
@@ -548,8 +551,11 @@ export class GestureEngine {
         ? 0
         : Math.sign(offset) * Math.min(1, (magnitude - deadzone) / 0.28);
     };
-    const moveX = bothPalms && !handsClose ? toMovementAxis(palmCenterX - 0.5) : 0;
-    const moveZ = bothPalms && !handsClose ? toMovementAxis(0.56 - palmCenterY) : 0;
+    // Use tracked hand positions for movement even when pose classification is
+    // uncertain. This prevents small lighting/angle differences from disabling
+    // movement while the player is holding both hands in view.
+    const moveX = bothHandsTracked && !handsClose ? toMovementAxis(palmCenterX - 0.5) : 0;
+    const moveZ = bothHandsTracked && !handsClose ? toMovementAxis(0.56 - palmCenterY) : 0;
 
     const leftCanPunch =
       !!leftLm && ((leftFist && leftPower >= 1.0) || (leftPose === 'neutral' && leftPower >= 1.45));
