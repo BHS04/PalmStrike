@@ -119,6 +119,8 @@ export interface GestureCalibration {
 export interface GestureSnapshot {
   move: MoveType;
   label: string;
+  moveX: number;
+  moveZ: number;
   leftSpeed: number;
   rightSpeed: number;
   leftPower: number;
