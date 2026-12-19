@@ -427,7 +427,7 @@ export class GameHUD {
           </span>
         </div>
         <div class="ps-title-top-right">
-          <div class="ps-title-badge"><span class="ps-status-dot"></span> CAMERA OPTIONAL</div>
+          <div class="ps-title-badge"><span class="ps-status-dot"></span> HAND TRACKING REQUIRED</div>
           <div class="ps-title-badge" id="ps-title-stats" aria-live="polite">WINS 0 &middot; BEST 0</div>
           <button class="ps-btn-secondary ps-settings-shortcut" id="ps-open-settings" type="button">Settings</button>
         </div>
