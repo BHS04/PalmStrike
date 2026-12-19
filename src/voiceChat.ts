@@ -229,13 +229,31 @@ export class RoomVoiceChat {
         member.publisherSessionId.length > 0
       );
       const current = new Set(others.map((member) => member.publisherSessionId));
-      for (const [sessionId, audio] of this.remoteAudio) {
-        if (!current.has(sessionId)) {
-          audio.pause();
-          audio.srcObject = null;
-          audio.remove();
-          this.remoteAudio.delete(sessionId);
+      const departed = Array.from(this.subscribedPublishers).filter((sessionId) =>
+        !current.has(sessionId)
+      );
+      if (departed.length > 0) {
+        const departedIds = new Set(departed);
+        const departedMembers = Array.from(this.trackOwnersByMid.values())
+          .filter((owner) => departedIds.has(owner.publisherSessionId));
+        const publisherIds = Array.from(new Set(
+          departedMembers.map((owner) => owner.publisherSessionId)
+        ));
+        if (publisherIds.length > 0) {
+          await this.request('unsubscribe', { publisherIds });
+        }
+        for (const sessionId of departed) {
+          const audio = this.remoteAudio.get(sessionId);
+          audio?.pause();
+          if (audio) {
+            audio.srcObject = null;
+            audio.remove();
+            this.remoteAudio.delete(sessionId);
+          }
           this.subscribedPublishers.delete(sessionId);
+        }
+        for (const [mid, owner] of this.trackOwnersByMid) {
+          if (departedIds.has(owner.publisherSessionId)) this.trackOwnersByMid.delete(mid);
         }
       }
 
