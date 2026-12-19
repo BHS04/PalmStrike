@@ -311,7 +311,7 @@ export class RoomVoiceChat {
     }
     const audio = document.createElement('audio');
     audio.autoplay = true;
-    audio.playsInline = true;
+    audio.setAttribute('playsinline', '');
     audio.preload = 'none';
     audio.setAttribute('aria-label', 'Voice from ' + (owner?.name ?? 'Opponent'));
     audio.srcObject = new MediaStream([event.track]);
