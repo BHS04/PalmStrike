@@ -2836,7 +2836,9 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private handleServerRoomSnapshot(srv: AuthRoomSnapshot): void {
-    if (!srv.connected && this.voiceChat?.isJoined) void this.voiceChat.leave();
+    if ((!srv.connected || srv.phase === 'ended') && this.voiceChat?.isJoined) {
+      void this.voiceChat.leave();
+    }
     this.gamePack = srv.gamePack;
     if (srv.connected && srv.phase === 'fighting') {
       if (this.mode !== 'server_arena') {
