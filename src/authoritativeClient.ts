@@ -78,10 +78,14 @@ export interface AuthoritativeInputPayload {
   strongGuard: boolean;
 }
 
-const ARENA_BASE_URL = (
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_ARENA_URL ?? 'https://palmstrike-arena.palmstrike-bhs04.workers.dev'
-).replace(/\\/+$/, '');
+const ARENA_BASE_URL = (() => {
+  const configured =
+    (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
+      ?.VITE_ARENA_URL ?? 'https://palmstrike-arena.palmstrike-bhs04.workers.dev';
+  let normalized = configured;
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  return normalized;
+})();
 const ARENA_WS_URL = ARENA_BASE_URL.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
 /**
