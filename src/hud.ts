@@ -37,7 +37,6 @@ export interface HudCallbacks {
   onStartArcade: () => void;
   onStartTraining: () => void;
   onStartDailyTrial: () => void;
-  onStartVersus: (arenaId: ArenaId) => void;
   onSelectDifficulty: (diff: DifficultyId) => void;
   onSelectGamePack: (pack: GamePackId) => void;
   onUpdateCustomAbilities: (abilities: CustomAbilityDef[]) => void;
@@ -53,15 +52,11 @@ export interface HudCallbacks {
   onReturnTitle: () => void;
   onRematch: () => void;
   onNextArena: () => void;
-  onAction: (move: MoveType, pressed: boolean) => void;
   onSensitivityChange: (val: number) => void;
   onCalibrationChange: (cal: GestureCalibration) => void;
-  onToggleInputProvider: (id: string, enabled: boolean) => void;
-  onEnableGyro: () => void;
   onToggleExplore: () => void;
   onPipCanvasReady: (canvas: HTMLCanvasElement | null) => void;
   onTutorialVisibilityChange: (open: boolean) => void;
-  onTutorialPracticeMove: (move: MoveType) => void;
   onTutorialStepComplete: (move: MoveType) => void;
   onSettingsVisibilityChange: (open: boolean) => void;
   onTestAudio: () => void;
@@ -145,7 +140,6 @@ interface TutorialStepDef {
   move: MoveType;
   short: string;
   title: string;
-  keyHint: string;
   instruction: string;
   iconSvg: string;
 }
@@ -155,7 +149,6 @@ const TUTORIAL_STEPS: TutorialStepDef[] = [
     move: MoveType.LEFT_PUNCH,
     short: 'Jab',
     title: 'Left Jab',
-    keyHint: 'J',
     instruction: 'Curl your left fingers into a fist and punch forward toward the screen.',
     iconSvg: `<svg viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="#5fb8ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="18" y="24" width="26" height="22" rx="6" fill="rgba(95,184,255,0.16)"/><path d="M24 24v-6a3 3 0 0 1 6 0v6M30 24v-7a3 3 0 0 1 6 0v7M36 24v-5a3 3 0 0 1 6 0v5"/><path d="M18 34h-5a3 3 0 0 0 0 6h5"/><path d="M12 16l8-6M8 24h6" stroke="#f7dc9b"/></svg>`,
   },
@@ -163,7 +156,6 @@ const TUTORIAL_STEPS: TutorialStepDef[] = [
     move: MoveType.RIGHT_PUNCH,
     short: 'Cross',
     title: 'Right Cross',
-    keyHint: 'K',
     instruction: 'Clench your right fist and drive a fast straight punch forward.',
     iconSvg: `<svg viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="#ff7a48" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="20" y="24" width="26" height="22" rx="6" fill="rgba(255,122,72,0.16)"/><path d="M22 24v-5a3 3 0 0 1 6 0v5M28 24v-7a3 3 0 0 1 6 0v7M34 24v-6a3 3 0 0 1 6 0v6"/><path d="M46 34h5a3 3 0 0 1 0 6h-5"/><path d="M52 16l-8-6M56 24h-6" stroke="#f7dc9b"/></svg>`,
   },
@@ -171,7 +163,6 @@ const TUTORIAL_STEPS: TutorialStepDef[] = [
     move: MoveType.BLOCK,
     short: 'Block',
     title: 'Open Palm Block',
-    keyHint: 'L',
     instruction: 'Spread either hand wide open in front of your chest to raise your guard.',
     iconSvg: `<svg viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="#38c29a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 31V18a2.5 2.5 0 0 1 5 0v11M26 28V12a2.5 2.5 0 0 1 5 0v16M31 28V11a2.5 2.5 0 0 1 5 0v17M36 29V15a2.5 2.5 0 0 1 5 0v16M41 34l5-6a2.5 2.5 0 0 1 4 3l-8 14c-2.5 4.5-6.5 7-11.5 7H27c-5.5 0-9-4.5-9-10V31a3 3 0 0 1 3-3" fill="rgba(56,194,154,0.14)"/></svg>`,
   },
@@ -179,7 +170,6 @@ const TUTORIAL_STEPS: TutorialStepDef[] = [
     move: MoveType.STRONG_GUARD,
     short: 'Guard',
     title: 'Cross Guard',
-    keyHint: 'G',
     instruction: 'Bring both hands close together in front of your chest to block heavy strikes.',
     iconSvg: `<svg viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="#f7dc9b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 46L44 16M48 46L20 16" stroke-width="5" stroke-opacity="0.35"/><path d="M16 46L44 16M48 46L20 16"/><path d="M32 8l18 8v15c0 12-8 20-18 25-10-5-18-13-18-25V16l18-8z" stroke-opacity="0.6" fill="rgba(247,220,155,0.08)"/></svg>`,
   },
@@ -187,7 +177,6 @@ const TUTORIAL_STEPS: TutorialStepDef[] = [
     move: MoveType.SPECIAL,
     short: 'Special',
     title: 'Palmstorm Special',
-    keyHint: 'Space',
     instruction: 'Raise both fists high above chest level together to unleash your special wave.',
     iconSvg: `<svg viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="#fff0b3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="30" r="18" fill="rgba(247,220,155,0.14)" stroke="#f7dc9b"/><path d="M32 6v6M32 48v6M8 30h6M50 30h6M15 13l4 4M45 43l4 4M49 13l-4 4M19 43l-4 4"/><rect x="19" y="25" width="11" height="11" rx="3" fill="rgba(95,184,255,0.35)" stroke="#5fb8ff"/><rect x="34" y="25" width="11" height="11" rx="3" fill="rgba(255,122,72,0.35)" stroke="#ff7a48"/></svg>`,
   },
@@ -251,16 +240,12 @@ export class GameHUD {
   private pFinisherEl!: HTMLSpanElement;
   private pBranchBarEl!: HTMLDivElement;
   private pBranchTimerEl!: HTMLDivElement;
-  private leftActionBtn!: HTMLButtonElement;
-  private rightActionBtn!: HTMLButtonElement;
-  private heavyActionBtn!: HTMLButtonElement;
   private dangerEl!: HTMLDivElement;
   private roundBannerEl!: HTMLDivElement;
   private roundBannerTextEl!: HTMLDivElement;
   private popupLayerEl!: HTMLDivElement;
   private bossBarTopEl!: HTMLDivElement;
   private bossBarBottomEl!: HTMLDivElement;
-  private p2StripEl!: HTMLDivElement;
   private diffBtns = new Map<DifficultyId, HTMLButtonElement>();
   private packCards = new Map<GamePackId, HTMLButtonElement>();
   private titleTabBtns = new Map<'battle' | 'loadout' | 'online', HTMLButtonElement>();
@@ -289,7 +274,6 @@ export class GameHUD {
   private replayModal!: ReplayVaultModal;
   private openReplaysBtn!: HTMLButtonElement;
   private openAbilitiesBtn!: HTMLButtonElement;
-  private touchPadEl!: HTMLDivElement;
   private replayBarEl!: HTMLDivElement;
   private replayTitleEl!: HTMLSpanElement;
   private replayShotEl!: HTMLSpanElement;
@@ -335,7 +319,6 @@ export class GameHUD {
   private dockModeBtn!: HTMLButtonElement;
   private dockStyleBtns = new Map<FighterStyleId, HTMLButtonElement>();
   private dockArenaBtns = new Map<ArenaId, HTMLButtonElement>();
-  private specialActionBtn!: HTMLButtonElement;
   private dockCollapsed = false;
   private pipVisible = false;
 
@@ -367,7 +350,6 @@ export class GameHUD {
   private tutStepNameEl!: HTMLHeadingElement;
   private tutStepDescEl!: HTMLParagraphElement;
   private tutCoachEl!: HTMLDivElement;
-  private tutTryBtn!: HTMLButtonElement;
   private tutPrevBtn!: HTMLButtonElement;
   private tutSkipBtn!: HTMLButtonElement;
   private tutorialOpen = false;
@@ -415,9 +397,6 @@ export class GameHUD {
   private calSfxValEl!: HTMLSpanElement;
   private calAmbSlider!: HTMLInputElement;
   private calAmbValEl!: HTMLSpanElement;
-  private calProvidersListEl!: HTMLDivElement;
-  private calGyroBtn!: HTMLButtonElement;
-  private lastProvidersKey = '';
   private settingsOpen = false;
   private calWizardPhase: CalWizardPhase = 'idle';
   private calWizardStartMs = 0;
@@ -473,7 +452,7 @@ export class GameHUD {
             <button class="ps-btn-secondary ps-hero-camera" id="ps-title-cam" type="button">Enable Camera</button>
           </div>
 
-          <p class="ps-camera-note"><span class="ps-status-dot"></span> Camera is optional. Start with keyboard or touch, then enable hand tracking when you are ready.</p>
+          <p class="ps-camera-note"><span class="ps-status-dot"></span> Camera required. Enable hand tracking, then use both open palms to move and your fists to strike.</p>
 
           <div class="ps-title-features" aria-label="Game features">
             <span>WEBCAM GESTURES</span>
@@ -508,8 +487,7 @@ export class GameHUD {
               <div class="ps-hub-btn-row">
                 <button class="ps-btn-secondary" id="ps-start-arcade" type="button"><span class="ps-mode-icon" aria-hidden="true">01</span> Arcade Ladder</button>
                 <button class="ps-btn-secondary" id="ps-start-daily" type="button"><span class="ps-mode-icon" aria-hidden="true">02</span> Daily Trial</button>
-                <button class="ps-btn-secondary" id="ps-start-versus" type="button"><span class="ps-mode-icon" aria-hidden="true">03</span> Local Versus</button>
-                <button class="ps-btn-secondary" id="ps-start-training" type="button"><span class="ps-mode-icon" aria-hidden="true">04</span> Training Dojo</button>
+                  <button class="ps-btn-secondary" id="ps-start-training" type="button"><span class="ps-mode-icon" aria-hidden="true">04</span> Training Dojo</button>
               </div>
               <div class="ps-title-diff-row" id="ps-diff-row">
                 <span class="ps-diff-lbl">DIFFICULTY</span>
@@ -540,7 +518,7 @@ export class GameHUD {
                 <span>ROOMS &amp; COMMUNITY</span>
               </div>
               <div class="ps-hub-btn-row">
-                <button class="ps-btn-secondary ps-online-primary" id="ps-open-online" type="button">Online Rooms <span>1v1 / 4v4</span></button>
+                <button class="ps-btn-secondary ps-online-primary" id="ps-open-online" type="button">Online Rooms <span>4v4 / 8-player Royale</span></button>
                 <button class="ps-btn-secondary" id="ps-open-replays" type="button">Battle Replays</button>
                 <button class="ps-btn-secondary" id="ps-open-tutorial" type="button">Gesture Tutorial</button>
               </div>
@@ -551,8 +529,8 @@ export class GameHUD {
       </main>
 
       <footer class="ps-title-footer">
-        <p class="ps-control-hint"><strong>P1</strong> &nbsp; J/K Strike &middot; H Heavy &middot; Q/E Dodge &middot; L Block &middot; G Guard &middot; Space Special <span class="ps-local-p2-hint"><strong>P2</strong> &nbsp; U/I/O &middot; ,/. Dodge &middot; P/; Block &middot; Enter Special</span></p>
-        <span class="ps-footer-note">CAMERA &middot; KEYBOARD &middot; TOUCH</span>
+        <p class="ps-control-hint">BOTH OPEN PALMS · MOVE &nbsp; FIST · PUNCH &nbsp; ONE OPEN PALM · BLOCK &nbsp; HANDS TOGETHER · GUARD &nbsp; BOTH FISTS RAISED · SPECIAL</p>
+        <span class="ps-footer-note">HAND GESTURES ONLY</span>
       </footer>
     `;
     this.root.appendChild(this.titleEl);
@@ -737,7 +715,6 @@ export class GameHUD {
       </div>
 
       <div class="ps-danger-indicator" id="ps-danger">STRIKE INCOMING</div>
-      <div class="ps-p2-strip hidden" id="ps-p2-strip">P2: Arrows Move &middot; U/I/O Punch/Heavy &middot; ,/. Slip &middot; P/; Block &middot; Enter Special</div>
       <div class="ps-popup-layer" id="ps-popup-layer"></div>
       <div class="ps-round-banner hidden" id="ps-round-banner">
         <div class="ps-round-banner-text" id="ps-round-banner-text">ROUND 1</div>
@@ -769,26 +746,15 @@ export class GameHUD {
 
       <div class="ps-training-card hidden" id="ps-training-card">
         <div class="ps-training-title">Gesture Drills</div>
-        <div class="ps-training-row" data-drill="leftPunch"><span>Left Punch (J)</span><span>&#9675;</span></div>
-        <div class="ps-training-row" data-drill="rightPunch"><span>Right Punch (K)</span><span>&#9675;</span></div>
-        <div class="ps-training-row" data-drill="block"><span>Open Palm Block (L)</span><span>&#9675;</span></div>
-        <div class="ps-training-row" data-drill="strongGuard"><span>Cross Guard (G)</span><span>&#9675;</span></div>
-        <div class="ps-training-row" data-drill="special"><span>Special Attack (Space)</span><span>&#9675;</span></div>
+        <div class="ps-training-row" data-drill="leftPunch"><span>Left fist · Jab</span><span>&#9675;</span></div>
+        <div class="ps-training-row" data-drill="rightPunch"><span>Right fist · Cross</span><span>&#9675;</span></div>
+        <div class="ps-training-row" data-drill="block"><span>One open palm · Block</span><span>&#9675;</span></div>
+        <div class="ps-training-row" data-drill="strongGuard"><span>Hands together · Guard</span><span>&#9675;</span></div>
+        <div class="ps-training-row" data-drill="special"><span>Both fists raised · Special</span><span>&#9675;</span></div>
         <label class="ps-sens-wrap">
           <span>Gesture Sensitivity</span>
           <input type="range" id="ps-sens-slider" min="0.5" max="2.0" step="0.1" value="1.0" />
         </label>
-      </div>
-
-      <div class="ps-touch-pad" id="ps-touch-pad">
-        <button class="ps-action-key" id="ps-btn-left" data-act="left_punch">J &middot; Jab</button>
-        <button class="ps-action-key" id="ps-btn-right" data-act="right_punch">K &middot; Cross</button>
-        <button class="ps-action-key" id="ps-btn-heavy" data-act="heavy_strike">H &middot; Heavy</button>
-        <button class="ps-action-key" data-act="dodge_left">Q &middot; Slip L</button>
-        <button class="ps-action-key" data-act="dodge_right">E &middot; Slip R</button>
-        <button class="ps-action-key" data-act="block">L &middot; Block</button>
-        <button class="ps-action-key" data-act="strong_guard">G &middot; Guard</button>
-        <button class="ps-action-key" id="ps-btn-special" data-act="special">Space &middot; Special</button>
       </div>
 
       <div class="ps-pip-card hidden" id="ps-pip-card">
@@ -862,7 +828,6 @@ export class GameHUD {
     this.popupLayerEl = this.hudLayerEl.querySelector('#ps-popup-layer')!;
     this.bossBarTopEl = this.hudLayerEl.querySelector('#ps-boss-top')!;
     this.bossBarBottomEl = this.hudLayerEl.querySelector('#ps-boss-bottom')!;
-    this.p2StripEl = this.hudLayerEl.querySelector('#ps-p2-strip')!;
     this.pGuardFillEl = this.hudLayerEl.querySelector('#ps-p-guard')!;
     this.eGuardFillEl = this.hudLayerEl.querySelector('#ps-e-guard')!;
     this.pRoutePipsEl = this.hudLayerEl.querySelector('#ps-p-route')!;
@@ -874,7 +839,6 @@ export class GameHUD {
     this.dailyTimerLblEl = this.hudLayerEl.querySelector('#ps-daily-timer')!;
     this.dailyTimerFillEl = this.hudLayerEl.querySelector('#ps-daily-timer-fill')!;
     this.dailyStepsEl = this.hudLayerEl.querySelector('#ps-daily-steps')!;
-    this.touchPadEl = this.hudLayerEl.querySelector('#ps-touch-pad')!;
     this.replayBarEl = this.hudLayerEl.querySelector('#ps-replay-bar')!;
     this.replayTitleEl = this.hudLayerEl.querySelector('#ps-rep-bar-title')!;
     this.replayShotEl = this.hudLayerEl.querySelector('#ps-rep-bar-shot')!;
@@ -946,26 +910,6 @@ export class GameHUD {
     this.pipGestureEl = this.hudLayerEl.querySelector('#ps-pip-gesture')!;
     this.pipHandsEl = this.hudLayerEl.querySelector('#ps-pip-hands')!;
     this.callbacks.onPipCanvasReady(this.pipCanvasEl);
-
-    this.leftActionBtn = this.hudLayerEl.querySelector('#ps-btn-left')!;
-    this.rightActionBtn = this.hudLayerEl.querySelector('#ps-btn-right')!;
-    this.heavyActionBtn = this.hudLayerEl.querySelector('#ps-btn-heavy')!;
-    this.specialActionBtn = this.hudLayerEl.querySelector('#ps-btn-special')!;
-
-    // Action buttons (pointer down/up parity for holdable blocks)
-    this.hudLayerEl.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((btn) => {
-      const move = btn.dataset.act as MoveType;
-      btn.addEventListener('pointerdown', (e) => {
-        e.preventDefault();
-        this.callbacks.onAction(move, true);
-      });
-      btn.addEventListener('pointerup', () => {
-        this.callbacks.onAction(move, false);
-      });
-      btn.addEventListener('pointerleave', () => {
-        this.callbacks.onAction(move, false);
-      });
-    });
 
     // Dock bar
     this.dockAnchorEl = this.hudLayerEl.querySelector('#ps-dock-anchor')!;
@@ -1103,7 +1047,7 @@ export class GameHUD {
             <div class="ps-tut-preview-box">
               <canvas class="ps-tut-canvas" id="ps-tut-canvas" width="260" height="168"></canvas>
               <div class="ps-tut-cam-overlay" id="ps-tut-cam-overlay">
-                <p id="ps-tut-cam-msg">Enable your webcam to practice punches and blocks live, or use J / K / L / G / Space.</p>
+                <p id="ps-tut-cam-msg">Enable your camera to practice the hand gestures shown here.</p>
                 <button class="ps-btn-primary" id="ps-tut-cam-start" style="padding:8px 16px;font-size:11px;">Enable Camera</button>
               </div>
             </div>
@@ -1156,7 +1100,6 @@ export class GameHUD {
               <div class="ps-tut-actions">
                 <div class="ps-tut-nav-group">
                   <button class="ps-btn-secondary" id="ps-tut-prev" style="padding:8px 12px;font-size:11px;">Back</button>
-                  <button class="ps-btn-secondary" id="ps-tut-try" style="padding:8px 12px;font-size:11px;">Try Move</button>
                   <button class="ps-btn-secondary" id="ps-tut-skip" style="padding:8px 12px;font-size:11px;">Skip</button>
                 </div>
                 <button class="ps-btn-primary" id="ps-tut-enter" style="padding:9px 18px;font-size:12px;">Enter Arena</button>
@@ -1195,7 +1138,6 @@ export class GameHUD {
     this.tutStepNameEl = this.tutorialEl.querySelector('#ps-tut-step-name')!;
     this.tutStepDescEl = this.tutorialEl.querySelector('#ps-tut-step-desc')!;
     this.tutCoachEl = this.tutorialEl.querySelector('#ps-tut-coach')!;
-    this.tutTryBtn = this.tutorialEl.querySelector('#ps-tut-try')!;
     this.tutPrevBtn = this.tutorialEl.querySelector('#ps-tut-prev')!;
     this.tutSkipBtn = this.tutorialEl.querySelector('#ps-tut-skip')!;
 
@@ -1239,12 +1181,6 @@ export class GameHUD {
       }
       this.renderTutorial();
     });
-    this.tutTryBtn.addEventListener('click', () => {
-      const step = TUTORIAL_STEPS[this.tutorialStepIndex];
-      if (!step) return;
-      this.callbacks.onTutorialPracticeMove(step.move);
-      this.notifyTutorialMove(step.move);
-    });
     const enterArenaFromTut = () => {
       this.closeTutorial();
       this.callbacks.onStartDuel(this.currentSelectedArena());
@@ -1278,14 +1214,14 @@ export class GameHUD {
               <div>
                 <span class="ps-setting-eyebrow">CONTROLS</span>
                 <h3 id="ps-setting-camera-title">Camera &amp; hand tracking</h3>
-                <p>Use your hands to punch, block and guard. A camera is optional.</p>
+                <p>Use hand gestures for every fight. A camera is required.</p>
               </div>
               <span class="ps-setting-status" id="ps-settings-camera-status">Camera off</span>
             </div>
             <div class="ps-setting-row">
               <div class="ps-setting-copy">
-                <strong>Webcam controls</strong>
-                <span>Turn hand tracking on or off.</span>
+                <strong>Hand tracking</strong>
+                <span>Enable or disable the camera gesture controls.</span>
               </div>
               <button class="ps-btn-secondary ps-setting-action" id="ps-cal-cam-toggle" type="button">Enable Camera</button>
             </div>
@@ -1331,7 +1267,7 @@ export class GameHUD {
             <summary>
               <span>
                 <strong>Advanced hand tracking</strong>
-                <small>Calibration, camera preview and other input devices</small>
+                <small>Calibration and camera preview</small>
               </span>
               <span class="ps-settings-advanced-chevron" aria-hidden="true">+</span>
             </summary>
@@ -1406,14 +1342,6 @@ export class GameHUD {
                     </label>
                   </div>
 
-                  <div class="ps-input-providers-box">
-                    <div class="ps-cal-audio-head">
-                      <span class="ps-cal-preset-lbl" style="margin:0;">Other input devices</span>
-                      <button class="ps-cal-preset-btn" id="ps-cal-enable-gyro" type="button">Enable gyro</button>
-                    </div>
-                    <div class="ps-providers-list" id="ps-cal-providers-list"></div>
-                  </div>
-
                   <div class="ps-cal-wizard" id="ps-cal-wizard">
                     <div class="ps-cal-wizard-head">
                       <span class="ps-cal-wizard-text" id="ps-cal-wizard-text">Auto-calibrate your hand shape and punch speed.</span>
@@ -1478,10 +1406,6 @@ export class GameHUD {
     this.calSfxValEl = this.settingsEl.querySelector('#ps-cal-sfx-val')!;
     this.calAmbSlider = this.settingsEl.querySelector('#ps-cal-amb')!;
     this.calAmbValEl = this.settingsEl.querySelector('#ps-cal-amb-val')!;
-    this.calProvidersListEl = this.settingsEl.querySelector('#ps-cal-providers-list')!;
-    this.calGyroBtn = this.settingsEl.querySelector('#ps-cal-enable-gyro')!;
-    this.calGyroBtn.addEventListener('click', () => this.callbacks.onEnableGyro());
-
     const presetsWrap = this.settingsEl.querySelector('#ps-cal-presets')!;
     for (const p of CAL_PRESETS) {
       const b = document.createElement('button');
@@ -1896,31 +1820,6 @@ export class GameHUD {
     this.calMuteBtn.textContent = snap.save.muted ? 'Muted (Unmute)' : 'Audio On';
     this.calMuteBtn.classList.toggle('active', !snap.save.muted);
 
-    // Universal Input Providers list
-    const providers = snap.inputProviders || [];
-    const pKey = providers.map((p) => `${p.id}:${p.enabled}:${p.connected}:${p.statusText}`).join('|');
-    if (pKey !== this.lastProvidersKey) {
-      this.lastProvidersKey = pKey;
-      this.calProvidersListEl.innerHTML = '';
-      for (const p of providers) {
-        const row = document.createElement('div');
-        row.className = 'ps-provider-row';
-        row.innerHTML = `
-          <div class="ps-provider-meta">
-            <span class="ps-provider-name">${p.label}</span>
-            <span class="ps-vrm-meta">${p.statusText}</span>
-          </div>
-          <button class="ps-cal-preset-btn${p.enabled ? ' active' : ''}" data-pid="${p.id}">${p.enabled ? 'On' : 'Off'}</button>
-        `;
-        row.querySelector('button')!.addEventListener('click', () => {
-          this.callbacks.onToggleInputProvider(p.id, !p.enabled);
-        });
-        this.calProvidersListEl.appendChild(row);
-      }
-      const gyro = providers.find((p) => p.id === 'gyroscope');
-      this.calGyroBtn.textContent = gyro?.enabled ? 'Gyro Active' : 'Enable Gyro / IMU';
-      this.calGyroBtn.classList.toggle('active', !!gyro?.enabled);
-    }
   }
 
   public notifyTutorialMove(move: MoveType): void {
@@ -1981,10 +1880,10 @@ export class GameHUD {
         camStatus === 'loading'
           ? 'Loading MediaPipe hand tracking...'
           : camStatus === 'denied'
-            ? 'Camera permission denied. Allow access in your browser or use Try Move / keys.'
+            ? 'Camera permission denied. Allow access in your browser to continue.'
             : camStatus === 'unavailable'
-              ? 'No webcam detected. You can still practice every step using J / K / L / G / Space.'
-              : 'Enable your webcam to practice punches and blocks live, or press J / K / L / G / Space.';
+              ? 'No webcam detected. Connect a camera to practice hand gestures.'
+              : 'Enable your camera to practice the hand gesture shown.';
     }
 
     // Telemetry bars & pose tags
@@ -2015,10 +1914,9 @@ export class GameHUD {
 
     const step = TUTORIAL_STEPS[this.tutorialStepIndex];
     this.tutIconEl.innerHTML = step.iconSvg;
-    this.tutStepTagEl.textContent = `Step ${this.tutorialStepIndex + 1} of ${TUTORIAL_STEPS.length} · Key: ${step.keyHint}`;
+    this.tutStepTagEl.textContent = `Step ${this.tutorialStepIndex + 1} of ${TUTORIAL_STEPS.length} · Gesture practice`;
     this.tutStepNameEl.textContent = step.title;
     this.tutStepDescEl.textContent = step.instruction;
-    this.tutTryBtn.textContent = `Try (${step.keyHint})`;
     this.tutPrevBtn.disabled = this.tutorialStepIndex === 0;
     this.tutSkipBtn.textContent = this.tutorialStepIndex === TUTORIAL_STEPS.length - 1 ? 'Finish' : 'Skip';
 
@@ -2031,7 +1929,7 @@ export class GameHUD {
 
     if (!camActive || !snap) {
       this.tutCoachEl.className = 'ps-tut-coach';
-      this.tutCoachEl.textContent = `Tip: Click "Enable Camera" for hand tracking, or press ${step.keyHint} / "Try" to preview.`;
+      this.tutCoachEl.textContent = 'Enable your camera, then perform the gesture shown.';
       return;
     }
 
@@ -2134,7 +2032,6 @@ export class GameHUD {
     this.pipVisible = snap.cameraStatus === 'active' || snap.cameraStatus === 'loading';
     const isReplay = snap.phase === GamePhase.REPLAY;
     this.pipCardEl.classList.toggle('hidden', !this.pipVisible || isTitle || isReplay);
-    this.touchPadEl.classList.toggle('hidden', isReplay);
     this.dockAnchorEl.classList.toggle('hidden', isReplay);
     this.replayBarEl.classList.toggle('hidden', !isReplay || !snap.replayState);
     if (this.pipVisible) {
@@ -2184,7 +2081,6 @@ export class GameHUD {
     }
 
     const activePack = GAME_PACKS[snap.gamePack];
-    this.specialActionBtn.textContent = `Space · ${activePack.specialName}`;
     if (snap.customAbilityProgress && snap.phase !== GamePhase.REPLAY) {
       this.customProgPillEl.classList.remove('hidden');
       this.customProgPillEl.textContent = `${snap.customAbilityProgress.name.toUpperCase()} ${snap.customAbilityProgress.matched}/${snap.customAbilityProgress.total}`;
@@ -2207,7 +2103,6 @@ export class GameHUD {
     this.pChiFillEl.classList.toggle('ready', snap.playerChi >= 100);
     this.pGuardFillEl.style.width = `${Math.min(100, snap.playerGuard)}%`;
     this.eGuardFillEl.style.width = `${Math.min(100, snap.enemyGuard)}%`;
-    this.specialActionBtn.classList.toggle('special-ready', snap.playerChi >= 100);
     const activeBranchLabel =
       snap.p1FinisherBranch === 'tempest'
         ? 'TEMPEST VORTEX!'
@@ -2227,13 +2122,6 @@ export class GameHUD {
     if (snap.p1FinisherReady) {
       this.pBranchTimerEl.style.width = `${Math.round(snap.p1FinisherWindow * 100)}%`;
     }
-
-    this.leftActionBtn.classList.toggle('branch-tempest', snap.p1FinisherReady);
-    this.rightActionBtn.classList.toggle('branch-solar', snap.p1FinisherReady);
-    this.heavyActionBtn.classList.toggle('branch-seismic', snap.p1FinisherReady);
-    this.leftActionBtn.textContent = snap.p1FinisherReady ? 'J · Tempest' : 'J · Jab';
-    this.rightActionBtn.textContent = snap.p1FinisherReady ? 'K · Solar' : 'K · Cross';
-    this.heavyActionBtn.textContent = snap.p1FinisherReady ? 'H · Seismic' : 'H · Heavy';
 
     for (let i = 0; i < this.pRoutePipsEl.children.length; i++) {
       this.pRoutePipsEl.children[i].classList.toggle('lit', i < snap.p1ComboRoute);
@@ -2268,7 +2156,6 @@ export class GameHUD {
     const isServer = snap.mode === 'server_arena' && !!snap.serverRoom;
     const isVersus = snap.mode === 'versus' || snap.mode === 'online' || isServer;
     this.eChiTrackEl.classList.toggle('hidden', !isVersus);
-    this.p2StripEl.classList.toggle('hidden', snap.mode !== 'versus');
     if (isVersus) {
       this.eChiFillEl.style.width = `${Math.min(100, snap.enemyChi)}%`;
       this.eChiFillEl.classList.toggle('ready', snap.enemyChi >= 100);
@@ -2458,7 +2345,6 @@ export class GameHUD {
           chip.innerHTML = `
             <span class="ps-daily-chip-num">${isDone ? '✓' : idx + 1}</span>
             <span class="ps-daily-chip-name">${step.short}</span>
-            <span class="ps-daily-chip-key">${step.keyHint}</span>
           `;
           this.dailyStepsEl.appendChild(chip);
         });
