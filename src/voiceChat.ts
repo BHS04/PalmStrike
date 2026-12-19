@@ -56,7 +56,7 @@ export class RoomVoiceChat {
   private closed = false;
   private subscribedPublishers = new Set<string>();
   private remoteAudio = new Map<string, HTMLAudioElement>();
-  private trackOwnersByMid = new Map<string, { publisherSessionId: string; name: string }>();
+  private trackOwnersByMid = new Map<string, { publisherSessionId: string; playerId: string; name: string }>();
   private state: VoiceChatState = {
     status: 'off',
     joined: false,
@@ -237,7 +237,7 @@ export class RoomVoiceChat {
         const departedMembers = Array.from(this.trackOwnersByMid.values())
           .filter((owner) => departedIds.has(owner.publisherSessionId));
         const publisherIds = Array.from(new Set(
-          departedMembers.map((owner) => owner.publisherSessionId)
+          departedMembers.map((owner) => owner.playerId)
         ));
         if (publisherIds.length > 0) {
           await this.request('unsubscribe', { publisherIds });
@@ -292,6 +292,7 @@ export class RoomVoiceChat {
       );
       this.trackOwnersByMid.set(track.mid, {
         publisherSessionId: track.sessionId,
+        playerId: owner?.playerId ?? '',
         name: owner?.name ?? 'Opponent',
       });
     }
