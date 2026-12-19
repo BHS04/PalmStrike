@@ -33,6 +33,9 @@ jobs:
       - name: Build production assets
         run: bun run build
 
+      - name: Enforce bundle budgets
+        run: bun run check:bundle
+
       - name: Smoke-test production server
         run: |
           PORT=4173 bun run start > /tmp/palmstrike-server.log 2>&1 &
