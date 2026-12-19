@@ -732,7 +732,14 @@ async function main(): Promise<void> {
         return;
       }
 
-      if (msg.type === 'start_match' && conn.id === room.hostId) {
+      if (msg.type === 'start_match' && conn.id === room.hostId && room.phase === 'lobby') {
+        if (room.fighters.size < 2) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            message: 'At least two fighters must join before the match can start.',
+          }));
+          return;
+        }
         room.phase = 'fighting';
         room.redScore = 0;
         room.blueScore = 0;
