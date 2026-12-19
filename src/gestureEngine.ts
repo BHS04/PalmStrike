@@ -535,10 +535,10 @@ export class GestureEngine {
     // Hold both open palms apart to move. Shift the pair left/right and up/down
     // inside the camera frame; the center area is a neutral dead zone.
     const bothPalms = !!leftLm && !!rightLm && leftOpen && rightOpen;
-    const palmCenterX = bothPalms
+    const palmCenterX = leftLm && rightLm && leftOpen && rightOpen
       ? ((1 - leftLm[9].x) + (1 - rightLm[9].x)) * 0.5
       : 0.5;
-    const palmCenterY = bothPalms
+    const palmCenterY = leftLm && rightLm && leftOpen && rightOpen
       ? (leftLm[9].y + rightLm[9].y) * 0.5
       : 0.56;
     const toMovementAxis = (offset: number): number => {
