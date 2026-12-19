@@ -138,19 +138,19 @@ function assignSpawns(room: ArenaRoom): void {
   reds.forEach((f, idx) => {
     const spread = (idx - (reds.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = 2.4;
+    f.z = 1.15;
     f.yaw = Math.PI;
   });
   blues.forEach((f, idx) => {
     const spread = (idx - (blues.length - 1) * 0.5) * 1.35;
     f.x = spread;
-    f.z = -2.4;
+    f.z = -1.15;
     f.yaw = 0;
   });
   ffas.forEach((f, idx) => {
     const angle = (idx / Math.max(1, ffas.length)) * Math.PI * 2;
-    f.x = Math.sin(angle) * 2.8;
-    f.z = Math.cos(angle) * 2.8;
+    f.x = Math.sin(angle) * 2.05;
+    f.z = Math.cos(angle) * 2.05;
     f.yaw = Math.atan2(-f.x, -f.z);
   });
 }
@@ -645,7 +645,8 @@ async function main(): Promise<void> {
         }
 
         const cap = maxFightersForMode(room.mode);
-        const asSpectator = !!msg.spectate || room.fighters.size >= cap;
+        const asSpectator =
+          !!msg.spectate || room.fighters.size >= cap || room.phase === 'fighting';
         conn.roomCode = room.code;
         conn.spectator = asSpectator;
         room.clients.set(conn.id, conn);
@@ -682,7 +683,7 @@ async function main(): Promise<void> {
             inputZ: 0,
           };
           room.fighters.set(conn.id, fighter);
-          if (room.phase === 'lobby') assignSpawns(room);
+          if (room.phase !== 'fighting') assignSpawns(room);
         }
 
         ws.send(
