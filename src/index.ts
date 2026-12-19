@@ -24,7 +24,7 @@ import {
   STYLES,
 } from './constants.ts';
 import { FighterAnimState, FighterRig } from './fighterRig.ts';
-import { GestureEngine } from './gestureEngine.ts';
+import type { GestureEngine } from './gestureEngine.ts';
 import { HandFingertipTrails } from './handTrails.ts';
 import { GameHUD } from './hud.ts';
 import { CombatParticles } from './particles.ts';
@@ -84,15 +84,17 @@ import {
 } from './input/providers.ts';
 import { MAX_ROOM_PLAYERS, MultiplayerManager, NetMessage } from './multiplayer.ts';
 import { GAME_PACKS, GamePackId } from './platform/gamePack.ts';
-import { VrmAvatarController } from './vrmAvatar.ts';
-import { createPresetVrmBuffer, VrmPresetId } from './vrmPresets.ts';
+import type { VrmAvatarController } from './vrmAvatar.ts';
+import type { VrmPresetId } from './vrmPresets.ts';
 import { VrmPersistenceStore } from './vrmStore.ts';
 
 class PalmStrikeScript extends xb.Script {
   private textures!: ProceduralTextureSet;
   private sound!: SoundEngine;
   private hud!: GameHUD;
-  private gesture!: GestureEngine;
+  private gesture: GestureEngine | null = null;
+  private gestureLoadPromise: Promise<GestureEngine> | null = null;
+  private gestureCanvas: HTMLCanvasElement | null = null;
   private particles!: CombatParticles;
   private packVfx!: PackVfxEngine;
   private handTrails!: HandFingertipTrails;
@@ -159,7 +161,7 @@ class PalmStrikeScript extends xb.Script {
   private prevSrvMoveZ = 0;
   private gamePack: GamePackId = 'hand_combat';
   private inputHub!: InputHub;
-  private webcamProvider!: WebcamHandProvider;
+  private webcamProvider: WebcamHandProvider | null = null;
   private keyTouchProvider!: KeyboardTouchProvider;
   private gyroProvider!: PhoneGyroProvider;
   private xrInputProvider!: WebXRControllerProvider;
@@ -383,55 +385,13 @@ class PalmStrikeScript extends xb.Script {
     // Build initial arena & opponent
     this.loadArena(this.arenaId);
 
-    // Real MediaPipe gesture engine (wrapped behind sensor-agnostic WebcamHandProvider)
-    this.gesture = new GestureEngine(
-      (move, isEdge) => {
-        if (this.settingsOpen) return;
-        if (this.phase === GamePhase.TITLE && this.tutorialOpen) {
-          if (isEdge || move === MoveType.BLOCK || move === MoveType.STRONG_GUARD) {
-            this.sound.unlock();
-            this.hud.notifyTutorialMove(move);
-          }
-          return;
-        }
-        this.webcamProvider?.pushGestureEdge(move, isEdge);
-      },
-      (status, label) => {
-        this.cameraStatus = status;
-        this.gestureLabel = label;
-        if (status !== 'active') this.handTrails?.clear();
-        this.pushHud();
-      },
-      (left, right, move) => {
-        const boostColor =
-          move === MoveType.SPECIAL
-            ? 0xfff0b3
-            : move === MoveType.STRONG_GUARD
-              ? 0xf7dc9b
-              : null;
-        this.handTrails?.setTrackedFrame(
-          { left, right, boostColor },
-          xb.core.camera,
-        );
-      },
-      (gSnap) => {
-        this.gestureLabel = gSnap.label;
-        if (this.tutorialOpen || this.settingsOpen) {
-          this.pushHud();
-        }
-      },
-    );
-    this.gesture.setSensitivity(this.save.sensitivity);
-    this.gesture.setCalibration(this.save.calibration);
-
-    // Universal Input Hub (sensor-independent abstraction across 5 hardware/input providers)
+    // Universal Input Hub starts without MediaPipe. The webcam provider is
+    // attached only when the player explicitly enables hand tracking.
     this.inputHub = new InputHub();
-    this.webcamProvider = new WebcamHandProvider(this.gesture);
     this.keyTouchProvider = new KeyboardTouchProvider();
     this.gyroProvider = new PhoneGyroProvider();
     this.xrInputProvider = new WebXRControllerProvider();
     this.hwBridgeProvider = new HardwareBridgeProvider();
-    this.inputHub.register(this.webcamProvider);
     this.inputHub.register(this.keyTouchProvider);
     this.inputHub.register(this.gyroProvider);
     this.inputHub.register(this.xrInputProvider);
@@ -550,7 +510,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onToggleCamera: () => {
         this.sound.unlock();
-        this.gesture.toggle();
+        void this.toggleCamera();
       },
       onToggleMute: () => {
         this.sound.unlock();
@@ -644,15 +604,21 @@ class PalmStrikeScript extends xb.Script {
       },
       onSensitivityChange: (val) => {
         this.save.sensitivity = val;
-        this.gesture.setSensitivity(val);
+        this.gesture?.setSensitivity(val);
         persistSave(this.save);
       },
       onCalibrationChange: (cal) => {
         this.save.calibration = cal;
-        this.gesture.setCalibration(cal);
+        this.gesture?.setCalibration(cal);
         persistSave(this.save);
       },
       onToggleInputProvider: (id, enabled) => {
+        if (id === 'webcam' && !this.webcamProvider && enabled) {
+          void this.ensureGestureEngine()
+            .then(() => this.inputHub.setProviderEnabled(id, enabled))
+            .catch(() => this.triggerCallout('HAND AI LOAD FAILED'));
+          return;
+        }
         this.inputHub.setProviderEnabled(id, enabled);
         this.pushHud();
       },
@@ -675,7 +641,8 @@ class PalmStrikeScript extends xb.Script {
         }
       },
       onPipCanvasReady: (canvas) => {
-        if (this.gesture) this.gesture.attachCanvas(canvas);
+        this.gestureCanvas = canvas;
+        this.gesture?.attachCanvas(canvas);
       },
       onTutorialVisibilityChange: (open) => {
         this.tutorialOpen = open;
@@ -694,7 +661,7 @@ class PalmStrikeScript extends xb.Script {
       },
       onSettingsVisibilityChange: (open) => {
         this.settingsOpen = open;
-        this.gesture.setCalibrationOverlay(open);
+        this.gesture?.setCalibrationOverlay(open);
         this.pushHud();
       },
       onTestAudio: () => {
@@ -702,6 +669,7 @@ class PalmStrikeScript extends xb.Script {
         this.sound.playHit('right', 3, 0);
       },
       onLoadVrm: async (slot, file) => {
+        const { VrmAvatarController } = await import('./vrmAvatar.ts');
         const { controller, buffer } = await VrmAvatarController.loadFromFile(file);
         this.attachLoadedVrm(slot, controller);
         await this.vrmStore.saveSlot({
@@ -715,6 +683,7 @@ class PalmStrikeScript extends xb.Script {
         this.pushHud();
       },
       onLoadVrmPreset: async (slot, presetId) => {
+        const { VrmAvatarController } = await import('./vrmAvatar.ts');
         const controller = await VrmAvatarController.loadPreset(presetId);
         this.attachLoadedVrm(slot, controller);
         await this.vrmStore.saveSlot({
@@ -728,6 +697,7 @@ class PalmStrikeScript extends xb.Script {
         this.pushHud();
       },
       onLoadVrmUrl: async (slot, url) => {
+        const { VrmAvatarController } = await import('./vrmAvatar.ts');
         const { controller, buffer } = await VrmAvatarController.loadFromUrl(url);
         this.attachLoadedVrm(slot, controller);
         await this.vrmStore.saveSlot({
@@ -757,6 +727,7 @@ class PalmStrikeScript extends xb.Script {
         }
       },
       onDownloadPresetVrm: async (presetId) => {
+        const { createPresetVrmBuffer } = await import('./vrmPresets.ts');
         const buf = await createPresetVrmBuffer(presetId);
         const blob = new Blob([buf], { type: 'model/gltf-binary' });
         const url = URL.createObjectURL(blob);
@@ -1014,6 +985,78 @@ class PalmStrikeScript extends xb.Script {
     this.resetPositions();
   }
 
+  private async ensureGestureEngine(): Promise<GestureEngine> {
+    if (this.gesture) return this.gesture;
+    if (this.gestureLoadPromise) return this.gestureLoadPromise;
+
+    this.gestureLoadPromise = import('./gestureEngine.ts')
+      .then(({ GestureEngine: GestureEngineClass }) => {
+        const engine = new GestureEngineClass(
+          (move, isEdge) => {
+            if (this.settingsOpen) return;
+            if (this.phase === GamePhase.TITLE && this.tutorialOpen) {
+              if (isEdge || move === MoveType.BLOCK || move === MoveType.STRONG_GUARD) {
+                this.sound.unlock();
+                this.hud.notifyTutorialMove(move);
+              }
+              return;
+            }
+            this.webcamProvider?.pushGestureEdge(move, isEdge);
+          },
+          (status, label) => {
+            this.cameraStatus = status;
+            this.gestureLabel = label;
+            if (status !== 'active') this.handTrails?.clear();
+            this.pushHud();
+          },
+          (left, right, move) => {
+            const boostColor =
+              move === MoveType.SPECIAL
+                ? 0xfff0b3
+                : move === MoveType.STRONG_GUARD
+                  ? 0xf7dc9b
+                  : null;
+            this.handTrails?.setTrackedFrame(
+              { left, right, boostColor },
+              xb.core.camera,
+            );
+          },
+          (gSnap) => {
+            this.gestureLabel = gSnap.label;
+            if (this.tutorialOpen || this.settingsOpen) this.pushHud();
+          },
+        );
+
+        engine.setSensitivity(this.save.sensitivity);
+        engine.setCalibration(this.save.calibration);
+        engine.setCalibrationOverlay(this.settingsOpen);
+        if (this.gestureCanvas) engine.attachCanvas(this.gestureCanvas);
+
+        this.gesture = engine;
+        this.webcamProvider = new WebcamHandProvider(engine);
+        this.inputHub.register(this.webcamProvider);
+        this.pushHud();
+        return engine;
+      })
+      .finally(() => {
+        this.gestureLoadPromise = null;
+      });
+
+    return this.gestureLoadPromise;
+  }
+
+  private async toggleCamera(): Promise<void> {
+    try {
+      const engine = await this.ensureGestureEngine();
+      await engine.toggle();
+    } catch {
+      this.cameraStatus = 'error';
+      this.gestureLabel = 'Hand AI failed to load';
+      this.triggerCallout('HAND AI LOAD FAILED');
+      this.pushHud();
+    }
+  }
+
   private attachLoadedVrm(
     slot: 'p1' | 'p2',
     avatar: VrmAvatarController,
@@ -1054,6 +1097,7 @@ class PalmStrikeScript extends xb.Script {
     const seq = ++this.aiVrmLoadSeq;
     const presetId = this.getArenaPresetVrm(id);
     try {
+      const { VrmAvatarController } = await import('./vrmAvatar.ts');
       const avatar = await VrmAvatarController.loadPreset(presetId);
       if (seq !== this.aiVrmLoadSeq || this.p2PinnedCustomVrm || !this.autoAiVrm) {
         avatar.dispose();
@@ -1077,6 +1121,7 @@ class PalmStrikeScript extends xb.Script {
     ]);
     if (p1Rec) {
       try {
+        const { VrmAvatarController } = await import('./vrmAvatar.ts');
         const avatar =
           p1Rec.kind === 'preset' && p1Rec.presetId
             ? await VrmAvatarController.loadPreset(p1Rec.presetId)
@@ -1090,6 +1135,7 @@ class PalmStrikeScript extends xb.Script {
     }
     if (p2Rec) {
       try {
+        const { VrmAvatarController } = await import('./vrmAvatar.ts');
         const avatar =
           p2Rec.kind === 'preset' && p2Rec.presetId
             ? await VrmAvatarController.loadPreset(p2Rec.presetId)
