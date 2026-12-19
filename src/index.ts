@@ -1047,6 +1047,13 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private async toggleCamera(): Promise<void> {
+    // Ignore repeated taps while the camera module or camera itself is starting.
+    if (this.gestureLoadPromise || this.cameraStatus === 'loading') return;
+    if (!this.gesture) {
+      this.cameraStatus = 'loading';
+      this.gestureLabel = 'Loading hand AI';
+      this.pushHud();
+    }
     try {
       const engine = await this.ensureGestureEngine();
       await engine.toggle();
