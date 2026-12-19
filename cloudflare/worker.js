@@ -562,6 +562,7 @@ export class RoomHub extends DurableObject {
     const room = this.room;
     const full = room.fighters.size >= maxFighters(room.mode);
     conn.spectator = spectate || full || room.phase === "fighting";
+    this.ctx.acceptWebSocket(server);
     server.serializeAttachment({
       id: conn.id,
       playerId: conn.playerId,
@@ -571,7 +572,6 @@ export class RoomHub extends DurableObject {
       messageWindowStartedAt: conn.messageWindowStartedAt,
       messageCount: conn.messageCount,
     });
-    this.ctx.acceptWebSocket(server);
     room.clients.set(conn.id, conn);
 
     let team = "spectator";
@@ -633,10 +633,20 @@ export class RoomHub extends DurableObject {
     await this.restoreLiveConnections(attachment);
     const conn = attachment && this.room?.clients.get(attachment.id);
     if (conn) await this.detachClient(conn);
+    try {
+      if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+        ws.close(code, reason);
+      } else {
+        ws.close();
+      }
+    } catch {
+      // The peer may already have closed the connection.
+    }
   }
 
   async webSocketError(ws, error) {
     console.error("PalmStrike room socket error", error);
+    try { ws.close(1011, "WebSocket error"); } catch { /* ignored */ }
     await this.webSocketClose(ws, 1011, "WebSocket error", false);
   }
 
