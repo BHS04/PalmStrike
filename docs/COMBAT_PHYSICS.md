@@ -42,6 +42,8 @@ Older Durable Object room snapshots predate velocity fields. The Worker restore 
 
 The server's yaw remains authoritative. The client interpolates local and remote presentation yaw along the shortest angular path, using the same frame damping as position smoothing. This changes only the visual interpolation; it does not modify the authoritative fighter orientation.
 
+The presentation interpolation uses the signed shortest difference between the current angle and the authoritative target angle, then advances by the existing frame damping factor. The interpolation should cross the ±π boundary without traversing nearly a full revolution.
+
 ## Manual gameplay checks still required
 
 - Compare straight and diagonal movement at the same input magnitude.
