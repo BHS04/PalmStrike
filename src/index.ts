@@ -1056,7 +1056,7 @@ class PalmStrikeScript extends xb.Script {
     // Start getUserMedia synchronously in the click's activation window. Loading
     // MediaPipe first can outlive that window and suppress the browser permission prompt.
     let cameraRequest: Promise<MediaStream> | null = null;
-    if (!this.gesture && navigator.mediaDevices?.getUserMedia) {
+    if (navigator.mediaDevices?.getUserMedia) {
       try {
         cameraRequest = navigator.mediaDevices.getUserMedia({
           video: {
@@ -1066,8 +1066,12 @@ class PalmStrikeScript extends xb.Script {
           },
           audio: false,
         });
+        // A rejection can arrive while the hand-tracking module is still loading.
+        // Attach a handler immediately; the original promise is still awaited below.
+        void cameraRequest.catch(() => undefined);
       } catch (error) {
         cameraRequest = Promise.reject(error);
+        void cameraRequest.catch(() => undefined);
       }
     }
 
