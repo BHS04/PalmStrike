@@ -1,4 +1,4 @@
-import { AuthRoomSummary, ServerRoomMode, TeamSide } from './authoritativeClient.ts';
+import { AuthLeaderboardRow, AuthRoomSummary, ServerRoomMode, TeamSide } from './authoritativeClient.ts';
 import {
   ARENA_ORDER,
   ARENAS,
@@ -81,6 +81,7 @@ export interface HudCallbacks {
   onServerStartMatch: () => void;
   onServerLeaveRoom: () => void;
   onServerListRooms: () => Promise<AuthRoomSummary[]>;
+  onServerLeaderboard: () => Promise<AuthLeaderboardRow[]>;
   onStudioOverlayChange: (open: boolean) => void;
   onWatchReplay: (id: string) => void;
   onToggleReplayStar: (id: string) => void;
@@ -994,6 +995,7 @@ export class GameHUD {
       onServerStartMatch: () => this.callbacks.onServerStartMatch(),
       onServerLeaveRoom: () => this.callbacks.onServerLeaveRoom(),
       onServerListRooms: () => this.callbacks.onServerListRooms(),
+      onServerLeaderboard: () => this.callbacks.onServerLeaderboard(),
       onVisibilityChange: (open) => this.callbacks.onStudioOverlayChange(open),
     });
     this.replayModal = new ReplayVaultModal(this.root, {
