@@ -101,8 +101,8 @@ export class OnlineRoomModal {
       <div class="ps-studio-card" role="dialog" aria-label="Online Arena Rooms">
         <div class="ps-studio-head">
           <div>
-            <h2 class="ps-studio-title">Multiplayer Arena &middot; Up to 8 Fighters + Spectators</h2>
-            <p class="ps-studio-sub">Switch between Authoritative Room Servers (1v1, 4v4 Team Battle, Battle Royale) and Direct P2P WebRTC.</p>
+            <h2 class="ps-studio-title">Multiplayer Arena &middot; 8 Fighters at Once</h2>
+            <p class="ps-studio-sub">Server rooms support simultaneous 1v1, 4v4 team battles or 8-player Battle Royale. Direct P2P is a rotating 1v1 queue.</p>
           </div>
           <button class="ps-tut-close" id="ps-net-close">Close</button>
         </div>
@@ -194,7 +194,7 @@ export class OnlineRoomModal {
               <button class="ps-btn-primary" id="ps-net-create">Create 6-Char P2P Room</button>
             </div>
             <p class="ps-studio-note" style="margin:0 0 8px;">
-              Up to ${MAX_ROOM_PLAYERS} peers in same-browser tabs or with Invite Tokens. For 4v4 Team Battles &amp; server authority, use the Authoritative Room Server tab.
+              Up to ${MAX_ROOM_PLAYERS} people can join a P2P room, but only the host and one challenger fight at a time. Choose Server Rooms for simultaneous 4v4 or 8-player Battle Royale.
             </p>
             <details class="ps-net-details" id="ps-net-host-manual">
               <summary>Cross-Device Manual Invite / Answer (No Server)</summary>
