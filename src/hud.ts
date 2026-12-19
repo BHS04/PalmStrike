@@ -452,7 +452,7 @@ export class GameHUD {
             <button class="ps-btn-secondary ps-hero-camera" id="ps-title-cam" type="button">Enable Camera</button>
           </div>
 
-          <p class="ps-camera-note"><span class="ps-status-dot"></span> Camera required. Enable hand tracking, then use both open palms to move and your fists to strike.</p>
+          <p class="ps-camera-note"><span class="ps-status-dot"></span> Camera required. Hold both open palms apart; shift them together to steer, raise them to move forward and lower them to retreat.</p>
 
           <div class="ps-title-features" aria-label="Game features">
             <span>WEBCAM GESTURES</span>
@@ -1038,6 +1038,7 @@ export class GameHUD {
         </div>
 
         <div class="ps-tut-stepper" id="ps-tut-stepper"></div>
+        <p class="ps-studio-note">Move with both open palms held apart: shift them left or right to steer, raise them to advance and lower them to retreat.</p>
 
         <div class="ps-tut-body">
           <div class="ps-tut-cam-col">
