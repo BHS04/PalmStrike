@@ -2,7 +2,8 @@
   "name": "PalmStrike – The Gesture Arena",
   "description": "A browser-based, camera-controlled 3D fighting game powered by MediaPipe hand tracking, procedural Three.js arenas, and an adaptive local fighting AI.",
   "requestFramePermissions": [
-    "camera"
+    "camera",
+    "microphone"
   ],
   "majorCapabilities": []
 }

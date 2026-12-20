@@ -25,6 +25,12 @@ import {
 } from './constants.ts';
 import { FighterAnimState, FighterRig } from './fighterRig.ts';
 import type { GestureEngine } from './gestureEngine.ts';
+import {
+  MediaAccessError,
+  mediaApiAvailable,
+  mediaErrorName,
+  requestCameraStream,
+} from './mediaPermissions.ts';
 import { RoomVoiceChat } from './voiceChat.ts';
 import { HandFingertipTrails } from './handTrails.ts';
 import { GameHUD } from './hud.ts';
@@ -520,7 +526,11 @@ class PalmStrikeScript extends xb.Script {
           voiceToken: room.voiceToken,
         }).catch((error) => {
           this.triggerCallout(
-            error instanceof Error ? error.message.toUpperCase().slice(0, 42) : 'VOICE CHAT UNAVAILABLE',
+            error instanceof MediaAccessError
+              ? error.short
+              : error instanceof Error
+                ? error.message.toUpperCase().slice(0, 60)
+                : 'VOICE CHAT UNAVAILABLE',
           );
         });
       },
@@ -1096,60 +1106,46 @@ class PalmStrikeScript extends xb.Script {
 
     // Start getUserMedia synchronously in the click's activation window. Loading
     // MediaPipe first can outlive that window and suppress the browser permission prompt.
-    let cameraRequest: Promise<MediaStream> | null = null;
-    if (navigator.mediaDevices?.getUserMedia) {
-      try {
-        cameraRequest = navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 320 },
-            height: { ideal: 240 },
-            facingMode: 'user',
-          },
-          audio: false,
-        });
-        // A rejection can arrive while the hand-tracking module is still loading.
-        // Attach a handler immediately; the original promise is still awaited below.
-        void cameraRequest.catch(() => undefined);
-      } catch (error) {
-        cameraRequest = Promise.reject(error);
-        void cameraRequest.catch(() => undefined);
-      }
+    if (!mediaApiAvailable()) {
+      this.pendingCameraAction = null;
+      this.cameraStatus = 'unavailable';
+      this.gestureLabel = 'Camera needs HTTPS';
+      this.triggerCallout(new MediaAccessError('camera', null).short);
+      this.pushHud();
+      return;
     }
+    const cameraRequest: Promise<MediaStream> = requestCameraStream();
+    // A rejection can arrive while the hand-tracking module is still loading.
+    // Attach a handler immediately; the original promise is still awaited below.
+    void cameraRequest.catch(() => undefined);
 
     this.cameraStatus = 'loading';
-    this.gestureLabel = cameraRequest ? 'Requesting camera permission' : 'Loading hand AI';
+    this.gestureLabel = 'Requesting camera permission';
     this.pushHud();
 
     try {
       const engine = await this.ensureGestureEngine();
-      if (cameraRequest) {
-        const stream = await cameraRequest;
-        await engine.start(stream);
-      } else {
-        await engine.toggle();
-      }
+      const stream = await cameraRequest;
+      await engine.start(stream);
     } catch (error) {
       this.pendingCameraAction = null;
-      const name = error instanceof DOMException ? error.name : '';
+      const name = mediaErrorName(error);
       this.cameraStatus =
         name === 'NotAllowedError' || name === 'PermissionDeniedError'
           ? 'denied'
           : name === 'NotFoundError' || name === 'DevicesNotFoundError'
             ? 'unavailable'
             : 'error';
+      const mediaFailure = error instanceof MediaAccessError;
       this.gestureLabel =
         this.cameraStatus === 'denied'
           ? 'Camera permission denied'
           : this.cameraStatus === 'unavailable'
             ? 'No camera found'
-            : 'Hand tracking failed';
-      this.triggerCallout(
-        this.cameraStatus === 'denied'
-          ? 'ALLOW CAMERA ACCESS IN YOUR BROWSER'
-          : this.cameraStatus === 'unavailable'
-            ? 'NO CAMERA FOUND'
-            : 'HAND TRACKING FAILED TO LOAD',
-      );
+            : mediaFailure
+              ? 'Camera unavailable'
+              : 'Hand tracking failed';
+      this.triggerCallout(mediaFailure ? error.short : 'HAND TRACKING FAILED TO LOAD');
       this.pushHud();
     }
   }

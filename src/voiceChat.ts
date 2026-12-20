@@ -1,3 +1,5 @@
+import { requestMicStream } from './mediaPermissions.ts';
+
 export type VoiceChatStatus = 'off' | 'connecting' | 'live' | 'error';
 
 export interface VoiceChatState {
@@ -83,19 +85,8 @@ export class RoomVoiceChat {
     if (!identity.roomCode || !identity.selfId || !identity.voiceToken) {
       throw new Error('Join a server room before enabling voice chat.');
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('This browser does not provide microphone access.');
-    }
-
     // Request microphone permission immediately during the user's click.
-    const capture = navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
+    const capture = requestMicStream();
     void capture.catch(() => undefined);
     this.setState({
       status: 'connecting',

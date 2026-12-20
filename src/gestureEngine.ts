@@ -11,6 +11,7 @@ import {
   HandPose,
   MoveType,
 } from './types.ts';
+import { mediaApiAvailable, mediaErrorName, requestCameraStream } from './mediaPermissions.ts';
 
 interface HandHistory {
   x: number;
@@ -149,24 +150,15 @@ export class GestureEngine {
 
   public async start(providedStream?: MediaStream): Promise<void> {
     if (this.status === 'active' || this.status === 'loading') return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.setStatus('unavailable', 'No Camera API');
+    if (!providedStream && !mediaApiAvailable()) {
+      this.setStatus('unavailable', 'HTTPS Required');
       return;
     }
 
     const gen = ++this.startGeneration;
     this.setStatus('loading', 'Starting Camera...');
     try {
-      const stream =
-        providedStream ??
-        (await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 320 },
-            height: { ideal: 240 },
-            facingMode: 'user',
-          },
-          audio: false,
-        }));
+      const stream = providedStream ?? (await requestCameraStream());
       if (gen !== this.startGeneration) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -224,11 +216,13 @@ export class GestureEngine {
         this.stopStreamOnly();
         return;
       }
-      const name = err instanceof DOMException ? err.name : '';
+      const name = mediaErrorName(err);
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         this.setStatus('denied', 'Camera Denied');
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         this.setStatus('unavailable', 'No Camera Found');
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        this.setStatus('error', 'Camera In Use');
       } else {
         this.setStatus('error', 'Tracking Offline');
       }
