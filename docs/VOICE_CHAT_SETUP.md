@@ -11,16 +11,16 @@ Voice chat is optional, open-mic audio for fighters in an authoritative room. It
 - Combat movement and game state remain on the existing authoritative room WebSocket. Microphone media does not travel through that socket.
 - Only connected fighters in the same room can publish or subscribe. Spectators cannot publish voice.
 
-## Release-time Cloudflare setup
+## Cloudflare production configuration
 
-Create a Cloudflare **Realtime SFU** application in the PalmStrike account. Keep its App ID and App Secret private. Configure these Worker secrets when the voice feature is approved for deployment:
+A Cloudflare **Realtime SFU** application has been created for PalmStrike production. The Worker `palmstrike-arena` has the following secret bindings configured:
 
 - `REALTIME_SFU_APP_ID` — the Realtime SFU application's ID.
 - `REALTIME_SFU_BEARER_TOKEN` — the Realtime SFU application's App Secret.
 
-The secret is read only by the Worker. It is never placed in browser bundles or sent to players.
+The App Secret is read only by the Worker. Neither secret value is committed to the repository, included in browser bundles, or sent to players.
 
-Cloudflare's Realtime SFU connection API uses `https://rtc.live.cloudflare.com/v1/apps/{appId}`; the Worker creates publisher and subscriber sessions and performs the track publication/subscription and renegotiation calls.
+Cloudflare's Realtime SFU connection API uses `https://rtc.live.cloudflare.com/v1/apps/{appId}`; the Worker creates publisher and subscriber sessions and performs the track publication/subscription and renegotiation calls. Use a separate SFU app for a future staging environment.
 
 ## Expected experience
 
@@ -31,6 +31,10 @@ Cloudflare's Realtime SFU connection API uses `https://rtc.live.cloudflare.com/v
 
 Audio is not saved by PalmStrike. Voice activity does not affect match results or leaderboard records.
 
-## Not yet released
+## Production release status
 
-This feature branch is not merged or deployed. Production will continue to use the currently deployed version until the release is explicitly approved and the Realtime SFU credentials are configured.
+The voice-chat feature and combat physics/UI improvements are merged into `main`. The frontend is deployed at [palmstrike.vercel.app](https://palmstrike.vercel.app), and the `palmstrike-arena` Worker has the SFU secrets and production voice endpoints configured.
+
+The automated release checks passed, including TypeScript checks, Worker syntax validation, production build, bundle budget, and production-server smoke test. These checks do not replace hands-on testing of microphone permissions, two-device voice, several simultaneous speakers, mute/unmute, and disconnect cleanup.
+
+The eight additional VRM models are intentionally not part of this release; they can be added as a separate content update.
