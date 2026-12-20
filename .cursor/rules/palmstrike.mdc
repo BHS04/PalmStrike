@@ -1,0 +1,10 @@
+---
+description: PalmStrike project-wide engineering rules
+alwaysApply: true
+---
+
+Read the repository root AGENTS.md before making changes. It is the authoritative source for product intent, architecture boundaries, security, coding conventions, and required checks.
+
+For architecture and data flow, also read docs/ARCHITECTURE.md. Read the relevant feature document before editing multiplayer physics, voice chat, or media permissions.
+
+Keep PalmStrike camera/gesture-first, CPU-friendly, server-authoritative, and backward-compatible. Never put secrets in browser-visible VITE_ variables. Do not deploy or merge to main unless the user explicitly asks.
