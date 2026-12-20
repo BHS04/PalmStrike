@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a reproducible PalmStrike issue
+title: "[Bug]: "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share only information needed to reproduce the issue. Never include passwords, tokens, private audio, or personal data.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior.
+      placeholder: The camera permission prompt never appears after I press Enable Camera.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the game...
+        2. Select...
+        3. Observe...
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: Chrome 157 on Linux
+  - type: input
+    id: device
+    attributes:
+      label: Device / operating system
+      placeholder: Laptop model, Android phone, operating system
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Camera / gesture tracking
+        - Microphone / voice chat
+        - Online rooms / multiplayer
+        - Combat / physics
+        - VRM avatars
+        - UI / settings
+        - Performance
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or relevant logs
+      description: Remove tokens, credentials, and personal information before posting.
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
