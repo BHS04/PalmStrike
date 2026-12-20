@@ -115,6 +115,10 @@ async function createRealtimeSession(env) {
   }
   return result.sessionId;
 }
+async function discardRealtimeSession(env, sessionId) {
+  if (!sessionId) return;
+  await callRealtimeSfu(env, "/sessions/" + encodeURIComponent(sessionId), "DELETE");
+}
 function makeRoom(code, mode, gamePack, hostId) {
   return {
     code,
@@ -764,7 +768,13 @@ export class RoomHub extends DurableObject {
         if (!conn.voice && !pending) {
           pending = (async () => {
             const publisherSessionId = await createRealtimeSession(this.env);
-            const subscriberSessionId = await createRealtimeSession(this.env);
+            let subscriberSessionId = "";
+            try {
+              subscriberSessionId = await createRealtimeSession(this.env);
+            } catch (error) {
+              try { await discardRealtimeSession(this.env, publisherSessionId); } catch { /* best effort */ }
+              throw error;
+            }
             conn.voice = {
               publisherSessionId,
               subscriberSessionId,
@@ -927,8 +937,7 @@ export class RoomHub extends DurableObject {
       }
 
       if (action === "leave") {
-        conn.voice = null;
-        try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+        await this.discardVoiceSessions(conn);
         return json({ ok: true });
       }
       return json({ error: "Unknown voice operation." }, 404);
@@ -1037,9 +1046,26 @@ export class RoomHub extends DurableObject {
     );
   }
 
+  async discardVoiceSessions(conn) {
+    const voice = conn.voice;
+    if (!voice) return;
+    conn.voice = null;
+    try { conn.ws.serializeAttachment(serializeRoomClient(conn)); } catch { /* disconnected */ }
+    const sessions = [voice.publisherSessionId, voice.subscriberSessionId].filter(Boolean);
+    const results = await Promise.allSettled(
+      sessions.map((sessionId) => discardRealtimeSession(this.env, sessionId)),
+    );
+    for (const result of results) {
+      if (result.status === "rejected") {
+        console.warn("PalmStrike voice session cleanup deferred", result.reason);
+      }
+    }
+  }
+
   async detachClient(conn) {
     const room = this.room;
     if (!room || !room.clients.has(conn.id)) return;
+    await this.discardVoiceSessions(conn);
     room.clients.delete(conn.id);
     room.fighters.delete(conn.id);
     if (room.clients.size === 0) {
