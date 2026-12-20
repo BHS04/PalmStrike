@@ -193,6 +193,13 @@ export class RoomVoiceChat {
   public toggleMute(): void {
     if (!this.state.joined || !this.localTrack) return;
     this.localTrack.enabled = !this.localTrack.enabled;
+    // The next deliberate tap also retries remote audio playback when a browser
+    // initially blocks autoplay for a late-arriving WebRTC track.
+    if (this.localTrack.enabled) {
+      for (const audio of this.remoteAudio.values()) {
+        void audio.play().catch(() => undefined);
+      }
+    }
     this.setState({
       muted: !this.localTrack.enabled,
       message: this.localTrack.enabled ? 'Voice live' : 'Microphone muted',
@@ -317,6 +324,7 @@ export class RoomVoiceChat {
           sdp: this.subscriber!.localDescription.sdp,
         },
       });
+      await this.waitForConnection(this.subscriber!);
     }
 
     for (const member of members) this.subscribedPublishers.add(member.publisherSessionId);
