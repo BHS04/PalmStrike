@@ -728,8 +728,8 @@ export class GameHUD {
       </div>
 
       <div class="ps-danger-indicator" id="ps-danger">STRIKE INCOMING</div>
-      <div id="ps-voice-control" class="hidden" style="position:absolute;right:20px;top:112px;display:flex;align-items:center;gap:7px;pointer-events:auto;z-index:60;">
-        <span id="ps-voice-status" style="font-size:10px;letter-spacing:.08em;color:#b9c6d5;text-shadow:0 1px 4px #000;">VOICE OFF</span>
+      <div id="ps-voice-control" class="ps-voice-control hidden" role="group" aria-label="Room voice chat">
+        <span id="ps-voice-status" class="ps-voice-status" role="status" aria-live="polite">VOICE OFF</span>
         <button class="ps-dock-btn" id="ps-voice-mic" type="button" aria-label="Join room voice">Join Voice</button>
         <button class="ps-dock-btn" id="ps-voice-leave" type="button" aria-label="Leave room voice" hidden>Leave</button>
       </div>
@@ -2074,8 +2074,13 @@ export class GameHUD {
       : voice.status === 'connecting'
         ? 'CONNECTING'
         : voice.status === 'error'
-          ? 'VOICE ERROR'
+          ? (voice.message ? 'VOICE: ' + voice.message : 'VOICE ERROR')
           : 'VOICE OFF';
+    this.voiceStatusEl.dataset.state = voice.joined
+      ? voice.muted
+        ? 'muted'
+        : 'live'
+      : voice.status;
     this.voiceStatusEl.title = voice.message;
 
     // Mute button

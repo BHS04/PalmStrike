@@ -2,6 +2,14 @@ import { DurableObject } from "cloudflare:workers";
 
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const RING_RADIUS = 5.6;
+const KNOCKBACK_DECAY = 9;
+function clampToRing(fighter) {
+  const len = Math.hypot(fighter.x, fighter.z);
+  if (len > RING_RADIUS) {
+    fighter.x = (fighter.x / len) * RING_RADIUS;
+    fighter.z = (fighter.z / len) * RING_RADIUS;
+  }
+}
 const PACK_TUNING = {
   hand_combat: { dmg: 1, range: 1, speed: 1, chi: 1 },
   sword_duel: { dmg: 1.12, range: 1.28, speed: 0.96, chi: 1.05 },
@@ -196,6 +204,8 @@ function makeFighter(conn, team) {
     deaths: 0,
     inputX: 0,
     inputZ: 0,
+    vx: 0,
+    vz: 0,
   };
 }
 function resetFighter(fighter) {
@@ -218,6 +228,8 @@ function resetFighter(fighter) {
   fighter.deaths = 0;
   fighter.inputX = 0;
   fighter.inputZ = 0;
+  fighter.vx = 0;
+  fighter.vz = 0;
 }
 function pushEvent(room, event) {
   room.events.push({ ...event, id: room.nextEventId++, ttl: 1.5 });
@@ -261,7 +273,12 @@ function restoreRoom(data) {
     matchId: data.matchId || "",
     matchStartedAt: data.matchStartedAt || 0,
     matchRecorded: data.matchRecorded === true,
-    fighters: new Map((data.fighters || []).map((fighter) => [fighter.id, fighter])),
+    // Migrate rooms persisted before knockback velocity was introduced.
+    fighters: new Map((data.fighters || []).map((fighter) => [fighter.id, {
+      ...fighter,
+      vx: Number.isFinite(fighter.vx) ? fighter.vx : 0,
+      vz: Number.isFinite(fighter.vz) ? fighter.vz : 0,
+    }])),
     clients: new Map(),
     events: Array.isArray(data.events) ? data.events : [],
   };
@@ -365,12 +382,14 @@ function resolveHit(room, attacker, pack) {
     attacker.chi = Math.min(100, attacker.chi + spec.chi * pack.chi);
     if (distance > 0.05) {
       const push = attacker.move === "special" ? 0.65 : 0.28;
-      target.x += (dx / distance) * push;
-      target.z += (dz / distance) * push;
+      target.vx += (dx / distance) * push * KNOCKBACK_DECAY;
+      target.vz += (dz / distance) * push * KNOCKBACK_DECAY;
     }
     pushEvent(room, { kind: guardBroken ? "break" : "hit", x: target.x, z: target.z, text: "-" + damage, targetId: target.id, attackerId: attacker.id });
     if (target.hp <= 0) {
       target.ko = true;
+      target.vx = 0;
+      target.vz = 0;
       target.deaths += 1;
       target.respawnTimer = 2.6;
       attacker.kills += 1;
@@ -425,18 +444,22 @@ function stepRoom(room, dt) {
     const speed = fighter.hitstunTimer > 0 ? 0 :
       fighter.move !== "none" || fighter.blocking || fighter.strongGuard ? 0.9 : 3.1 * pack.speed;
     if (speed > 0 && (fighter.inputX !== 0 || fighter.inputZ !== 0)) {
+      // Normalize diagonal input so it cannot move faster than straight input.
+      let inputX = fighter.inputX;
+      let inputZ = fighter.inputZ;
+      const inputMagnitude = Math.hypot(inputX, inputZ);
+      if (inputMagnitude > 1) {
+        inputX /= inputMagnitude;
+        inputZ /= inputMagnitude;
+      }
       const forwardX = Math.sin(fighter.yaw);
       const forwardZ = Math.cos(fighter.yaw);
       const rightX = -forwardZ;
       const rightZ = forwardX;
-      fighter.x += (forwardX * fighter.inputZ + rightX * fighter.inputX) * speed * dt;
-      fighter.z += (forwardZ * fighter.inputZ + rightZ * fighter.inputX) * speed * dt;
+      fighter.x += (forwardX * inputZ + rightX * inputX) * speed * dt;
+      fighter.z += (forwardZ * inputZ + rightZ * inputX) * speed * dt;
     }
-    const ringDistance = Math.hypot(fighter.x, fighter.z);
-    if (ringDistance > RING_RADIUS) {
-      fighter.x = (fighter.x / ringDistance) * RING_RADIUS;
-      fighter.z = (fighter.z / ringDistance) * RING_RADIUS;
-    }
+    clampToRing(fighter);
     if (fighter.move !== "none") {
       fighter.moveTimer += dt;
       const progress = fighter.moveDur > 0 ? fighter.moveTimer / fighter.moveDur : 1;
@@ -451,6 +474,21 @@ function stepRoom(room, dt) {
       }
     }
   }
+  // Integrate knockback once all attacks for this tick have resolved.
+  // Analytic integration preserves the intended slide distance at different tick rates.
+  for (const fighter of fighters) {
+    if (fighter.ko || (fighter.vx === 0 && fighter.vz === 0)) continue;
+    const decay = Math.exp(-KNOCKBACK_DECAY * dt);
+    const travel = (1 - decay) / KNOCKBACK_DECAY;
+    fighter.x += fighter.vx * travel;
+    fighter.z += fighter.vz * travel;
+    fighter.vx *= decay;
+    fighter.vz *= decay;
+    if (Math.abs(fighter.vx) < 0.02) fighter.vx = 0;
+    if (Math.abs(fighter.vz) < 0.02) fighter.vz = 0;
+    clampToRing(fighter);
+  }
+
   for (let i = 0; i < fighters.length; i++) {
     const a = fighters[i];
     if (a.ko) continue;
@@ -468,8 +506,14 @@ function stepRoom(room, dt) {
         a.z -= nz * push;
         b.x += nx * push;
         b.z += nz * push;
+      } else if (distance <= 0.001) {
+        a.x -= 0.475;
+        b.x += 0.475;
       }
     }
+  }
+  for (const fighter of fighters) {
+    if (!fighter.ko) clampToRing(fighter);
   }
   const targetScore = room.mode === "1v1" ? 2 : 8;
   if (room.mode === "royale") {

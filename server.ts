@@ -61,6 +61,8 @@ interface ServerFighter {
   deaths: number;
   inputX: number;
   inputZ: number;
+  vx: number;
+  vz: number;
 }
 
 interface RoomEvent {
@@ -103,6 +105,15 @@ interface ArenaRoom {
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const RING_RADIUS = 5.6;
+const KNOCKBACK_DECAY = 9; // exponential velocity decay, in 1/s
+
+function clampToRing(f: { x: number; z: number }): void {
+  const len = Math.hypot(f.x, f.z);
+  if (len > RING_RADIUS) {
+    f.x = (f.x / len) * RING_RADIUS;
+    f.z = (f.z / len) * RING_RADIUS;
+  }
+}
 
 function genRoomCode(): string {
   let out = '';
@@ -175,6 +186,8 @@ function resetFighterForFight(f: ServerFighter): void {
   f.ko = false;
   f.kills = 0;
   f.deaths = 0;
+  f.vx = 0;
+  f.vz = 0;
 }
 
 function pushEvent(
@@ -305,19 +318,23 @@ function stepRoom(room: ArenaRoom, dt: number): void {
           ? 0.9
           : 3.1 * pack.speed;
     if (spd > 0 && (f.inputX !== 0 || f.inputZ !== 0)) {
+      // Normalize movement so diagonal input cannot exceed straight-line speed.
+      let ix = f.inputX;
+      let iz = f.inputZ;
+      const inputMagnitude = Math.hypot(ix, iz);
+      if (inputMagnitude > 1) {
+        ix /= inputMagnitude;
+        iz /= inputMagnitude;
+      }
       const fwdX = Math.sin(f.yaw);
       const fwdZ = Math.cos(f.yaw);
       const rightX = -fwdZ;
       const rightZ = fwdX;
-      f.x += (fwdX * f.inputZ + rightX * f.inputX) * spd * dt;
-      f.z += (fwdZ * f.inputZ + rightZ * f.inputX) * spd * dt;
+      f.x += (fwdX * iz + rightX * ix) * spd * dt;
+      f.z += (fwdZ * iz + rightZ * ix) * spd * dt;
     }
 
-    const len = Math.hypot(f.x, f.z);
-    if (len > RING_RADIUS) {
-      f.x = (f.x / len) * RING_RADIUS;
-      f.z = (f.z / len) * RING_RADIUS;
-    }
+    clampToRing(f);
 
     if (f.move !== 'none') {
       f.moveTimer += dt;
@@ -332,6 +349,21 @@ function stepRoom(room: ArenaRoom, dt: number): void {
         f.moveDur = 0;
       }
     }
+  }
+
+  // Advance all knockback after attacks have been resolved for this tick.
+  // Analytic integration keeps the total slide distance stable across tick rates.
+  for (const f of list) {
+    if (f.ko || (f.vx === 0 && f.vz === 0)) continue;
+    const decay = Math.exp(-KNOCKBACK_DECAY * dt);
+    const travel = (1 - decay) / KNOCKBACK_DECAY;
+    f.x += f.vx * travel;
+    f.z += f.vz * travel;
+    f.vx *= decay;
+    f.vz *= decay;
+    if (Math.abs(f.vx) < 0.02) f.vx = 0;
+    if (Math.abs(f.vz) < 0.02) f.vz = 0;
+    clampToRing(f);
   }
 
   // 2. Push apart overlapping fighters
@@ -353,8 +385,15 @@ function stepRoom(room: ArenaRoom, dt: number): void {
         a.z -= nz * push;
         b.x += nx * push;
         b.z += nz * push;
+      } else if (dist <= 0.001) {
+        // Deterministic fallback when two fighters occupy exactly the same point.
+        a.x -= minSep * 0.5;
+        b.x += minSep * 0.5;
       }
     }
+  }
+  for (const f of list) {
+    if (!f.ko) clampToRing(f);
   }
 
   // 3. Check match win conditions
@@ -486,8 +525,8 @@ function resolveAuthoritativeHit(
 
     if (dist > 0.05) {
       const pushDist = attacker.move === 'special' ? 0.65 : 0.28;
-      target.x += (dx / dist) * pushDist;
-      target.z += (dz / dist) * pushDist;
+      target.vx += (dx / dist) * pushDist * KNOCKBACK_DECAY;
+      target.vz += (dz / dist) * pushDist * KNOCKBACK_DECAY;
     }
 
     pushEvent(room, {
@@ -501,6 +540,8 @@ function resolveAuthoritativeHit(
 
     if (target.hp <= 0) {
       target.ko = true;
+      target.vx = 0;
+      target.vz = 0;
       target.deaths += 1;
       target.respawnTimer = 2.6;
       attacker.kills += 1;
@@ -704,6 +745,8 @@ async function main(): Promise<void> {
             deaths: 0,
             inputX: 0,
             inputZ: 0,
+            vx: 0,
+            vz: 0,
           };
           room.fighters.set(conn.id, fighter);
           if (room.phase !== 'fighting') assignSpawns(room);
