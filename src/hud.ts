@@ -32,6 +32,14 @@ import { OnlineRoomModal } from './onlineRoomModal.ts';
 import { REPLAY_CAMERA_OPTIONS, ReplayCameraAngle } from './replay.ts';
 import { ReplayVaultModal } from './replayModal.ts';
 
+export interface VoiceChatUiState {
+  status: 'off' | 'connecting' | 'live' | 'error';
+  joined: boolean;
+  muted: boolean;
+  participants: number;
+  message: string;
+}
+
 export interface HudCallbacks {
   onStartDuel: (arenaId: ArenaId) => void;
   onStartArcade: () => void;
@@ -44,6 +52,9 @@ export interface HudCallbacks {
   onSelectStyle: (styleId: FighterStyleId) => void;
   onUpdateFighterProfile: (profile: FighterProfile) => void;
   onToggleCamera: () => void;
+  onToggleVoiceChat: () => void;
+  onLeaveVoiceChat: () => void;
+  getVoiceChatState: () => VoiceChatUiState;
   onToggleMute: () => void;
   onSfxVolumeChange: (val: number) => void;
   onAmbianceVolumeChange: (val: number) => void;
@@ -318,6 +329,10 @@ export class GameHUD {
   private dockCamBtn!: HTMLButtonElement;
   private dockMuteBtn!: HTMLButtonElement;
   private dockModeBtn!: HTMLButtonElement;
+  private voiceControlEl!: HTMLDivElement;
+  private voiceMicBtn!: HTMLButtonElement;
+  private voiceLeaveBtn!: HTMLButtonElement;
+  private voiceStatusEl!: HTMLSpanElement;
   private dockStyleBtns = new Map<FighterStyleId, HTMLButtonElement>();
   private dockArenaBtns = new Map<ArenaId, HTMLButtonElement>();
   private dockCollapsed = false;
@@ -713,6 +728,11 @@ export class GameHUD {
       </div>
 
       <div class="ps-danger-indicator" id="ps-danger">STRIKE INCOMING</div>
+      <div id="ps-voice-control" class="ps-voice-control hidden" role="group" aria-label="Room voice chat">
+        <span id="ps-voice-status" class="ps-voice-status" role="status" aria-live="polite">VOICE OFF</span>
+        <button class="ps-dock-btn" id="ps-voice-mic" type="button" aria-label="Join room voice">Join Voice</button>
+        <button class="ps-dock-btn" id="ps-voice-leave" type="button" aria-label="Leave room voice" hidden>Leave</button>
+      </div>
       <div class="ps-popup-layer" id="ps-popup-layer"></div>
       <div class="ps-round-banner hidden" id="ps-round-banner">
         <div class="ps-round-banner-text" id="ps-round-banner-text">ROUND 1</div>
@@ -907,6 +927,12 @@ export class GameHUD {
     this.pipStatusEl = this.hudLayerEl.querySelector('#ps-pip-status')!;
     this.pipGestureEl = this.hudLayerEl.querySelector('#ps-pip-gesture')!;
     this.pipHandsEl = this.hudLayerEl.querySelector('#ps-pip-hands')!;
+    this.voiceControlEl = this.hudLayerEl.querySelector('#ps-voice-control')!;
+    this.voiceMicBtn = this.hudLayerEl.querySelector('#ps-voice-mic')!;
+    this.voiceLeaveBtn = this.hudLayerEl.querySelector('#ps-voice-leave')!;
+    this.voiceStatusEl = this.hudLayerEl.querySelector('#ps-voice-status')!;
+    this.voiceMicBtn.addEventListener('click', () => this.callbacks.onToggleVoiceChat());
+    this.voiceLeaveBtn.addEventListener('click', () => this.callbacks.onLeaveVoiceChat());
     this.callbacks.onPipCanvasReady(this.pipCanvasEl);
 
     // Dock bar
@@ -2024,13 +2050,45 @@ export class GameHUD {
     this.titleCamBtn.textContent = camActive ? 'Camera Ready' : camLabel === 'Cam: Off' ? 'Enable Camera' : camLabel;
     this.titleCamBtn.classList.toggle('active', camActive);
 
+    const isReplay = snap.phase === GamePhase.REPLAY;
+    const voice = this.callbacks.getVoiceChatState();
+    const canUseVoice =
+      snap.mode === 'server_arena' &&
+      snap.serverRoom?.connected === true &&
+      snap.serverRoom.phase === 'fighting' &&
+      snap.serverRoom.selfTeam !== 'spectator' &&
+      !isReplay;
+    this.voiceControlEl.classList.toggle('hidden', !canUseVoice);
+    this.voiceMicBtn.textContent = voice.status === 'connecting'
+      ? 'Connecting…'
+      : !voice.joined
+        ? (voice.status === 'error' ? 'Retry Voice' : 'Join Voice')
+        : voice.muted
+          ? 'Unmute'
+          : 'Mute';
+    this.voiceMicBtn.disabled = voice.status === 'connecting';
+    this.voiceMicBtn.classList.toggle('active', voice.joined && !voice.muted);
+    this.voiceLeaveBtn.hidden = !voice.joined;
+    this.voiceStatusEl.textContent = voice.joined
+      ? 'VOICE LIVE · ' + voice.participants
+      : voice.status === 'connecting'
+        ? 'CONNECTING'
+        : voice.status === 'error'
+          ? (voice.message ? 'VOICE: ' + voice.message : 'VOICE ERROR')
+          : 'VOICE OFF';
+    this.voiceStatusEl.dataset.state = voice.joined
+      ? voice.muted
+        ? 'muted'
+        : 'live'
+      : voice.status;
+    this.voiceStatusEl.title = voice.message;
+
     // Mute button
     this.dockMuteBtn.textContent = snap.save.muted ? 'Muted' : 'Audio On';
     this.dockMuteBtn.classList.toggle('active', !snap.save.muted);
 
     // Show PIP only when camera is active or loading (hidden during replay playback)
     this.pipVisible = snap.cameraStatus === 'active' || snap.cameraStatus === 'loading';
-    const isReplay = snap.phase === GamePhase.REPLAY;
     this.pipCardEl.classList.toggle('hidden', !this.pipVisible || isTitle || isReplay);
     this.dockAnchorEl.classList.toggle('hidden', isReplay);
     this.replayBarEl.classList.toggle('hidden', !isReplay || !snap.replayState);

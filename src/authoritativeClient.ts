@@ -56,6 +56,7 @@ export interface AuthRoomSnapshot {
   gamePack: GamePackId;
   phase: 'lobby' | 'fighting' | 'ended';
   selfId: string;
+  voiceToken: string;
   hostId: string;
   selfTeam: TeamSide;
   roundTimer: number;
@@ -135,6 +136,7 @@ export class AuthoritativeRoomClient {
     gamePack: 'hand_combat',
     phase: 'lobby',
     selfId: '',
+    voiceToken: '',
     hostId: '',
     selfTeam: 'red',
     roundTimer: 99,
@@ -176,6 +178,36 @@ export class AuthoritativeRoomClient {
     } catch {
       return [];
     }
+  }
+
+  public async voiceRequest(
+    action: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    const { roomCode, selfId, voiceToken } = this.state;
+    if (!this.isConnected || !roomCode || !selfId || !voiceToken) {
+      throw new Error('Join a server room before using voice chat.');
+    }
+    const response = await fetch(
+      ARENA_BASE_URL + '/api/voice/' + encodeURIComponent(roomCode) + '/' + encodeURIComponent(action),
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...payload, playerId: selfId, voiceToken }),
+      },
+    );
+    let data: Record<string, unknown> = {};
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      throw new Error('The voice service returned an unreadable response.');
+    }
+    if (!response.ok) {
+      throw new Error(
+        typeof data.error === 'string' ? data.error : 'Voice chat request failed.',
+      );
+    }
+    return data;
   }
 
   public async listLeaderboard(limit = 10): Promise<AuthLeaderboardRow[]> {
@@ -228,6 +260,7 @@ export class AuthoritativeRoomClient {
       error: '',
       mode: opts.mode,
       gamePack: opts.gamePack,
+      voiceToken: '',
     };
     this.onSnapshot(this.state);
 
@@ -267,6 +300,7 @@ export class AuthoritativeRoomClient {
               status: 'connected',
               error: '',
               selfId: String(msg.selfId ?? ''),
+              voiceToken: String(msg.voiceToken ?? ''),
               roomCode: String(msg.roomCode ?? ''),
               selfTeam: (msg.team as TeamSide) ?? 'red',
             };
@@ -418,6 +452,7 @@ export class AuthoritativeRoomClient {
       connected: false,
       status: 'idle',
       roomCode: '',
+      voiceToken: '',
       fighters: [],
       recentEvents: [],
       winnerText: '',

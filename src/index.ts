@@ -25,6 +25,7 @@ import {
 } from './constants.ts';
 import { FighterAnimState, FighterRig } from './fighterRig.ts';
 import type { GestureEngine } from './gestureEngine.ts';
+import { RoomVoiceChat } from './voiceChat.ts';
 import { HandFingertipTrails } from './handTrails.ts';
 import { GameHUD } from './hud.ts';
 import { CombatParticles } from './particles.ts';
@@ -81,6 +82,15 @@ import { GAME_PACKS, GamePackId } from './platform/gamePack.ts';
 import type { VrmAvatarController } from './vrmAvatar.ts';
 import type { VrmPresetId } from './vrmPresets.ts';
 import { VrmPersistenceStore } from './vrmStore.ts';
+
+/** Interpolate angles along the shortest arc so rotation never spins the long way round. */
+function lerpAngle(from: number, to: number, t: number): number {
+  const TAU = Math.PI * 2;
+  let delta = (to - from) % TAU;
+  if (delta > Math.PI) delta -= TAU;
+  else if (delta < -Math.PI) delta += TAU;
+  return from + delta * t;
+}
 
 class PalmStrikeScript extends xb.Script {
   private textures!: ProceduralTextureSet;
@@ -146,6 +156,7 @@ class PalmStrikeScript extends xb.Script {
   private net!: MultiplayerManager;
   private netSyncTimer = 0;
   private authClient!: AuthoritativeRoomClient;
+  private voiceChat!: RoomVoiceChat;
   private remoteRigs = new Map<string, FighterRig>();
   private remotePositions = new Map<string, THREE.Vector3>();
   private srvInputTimer = 0;
@@ -384,6 +395,10 @@ class PalmStrikeScript extends xb.Script {
       (srvSnap) => this.handleServerRoomSnapshot(srvSnap),
       (events) => this.handleServerEvents(events),
     );
+    this.voiceChat = new RoomVoiceChat(
+      (action, payload) => this.authClient.voiceRequest(action, payload),
+      () => this.pushHud(),
+    );
 
     // Free peer-to-peer WebRTC multiplayer engine (supports 1v1 & 2-8 player group arenas)
     this.net = new MultiplayerManager(
@@ -488,6 +503,31 @@ class PalmStrikeScript extends xb.Script {
         this.sound.unlock();
         void this.toggleCamera();
       },
+      onToggleVoiceChat: () => {
+        this.sound.unlock();
+        if (this.voiceChat.isJoined) {
+          this.voiceChat.toggleMute();
+          return;
+        }
+        const room = this.authClient.getSnapshot();
+        if (!room.connected || room.selfTeam === 'spectator') {
+          this.triggerCallout('JOIN A ROOM AS A FIGHTER TO USE VOICE');
+          return;
+        }
+        void this.voiceChat.join({
+          roomCode: room.roomCode,
+          selfId: room.selfId,
+          voiceToken: room.voiceToken,
+        }).catch((error) => {
+          this.triggerCallout(
+            error instanceof Error ? error.message.toUpperCase().slice(0, 42) : 'VOICE CHAT UNAVAILABLE',
+          );
+        });
+      },
+      onLeaveVoiceChat: () => {
+        void this.voiceChat.leave();
+      },
+      getVoiceChatState: () => this.voiceChat.getState(),
       onToggleMute: () => {
         this.sound.unlock();
         this.save.muted = !this.save.muted;
@@ -2794,6 +2834,7 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private leaveServerRoom(): void {
+    void this.voiceChat?.leave();
     this.authClient?.disconnect();
     this.clearRemoteRigs();
     if (this.mode === 'server_arena') {
@@ -2804,6 +2845,9 @@ class PalmStrikeScript extends xb.Script {
   }
 
   private handleServerRoomSnapshot(srv: AuthRoomSnapshot): void {
+    if ((!srv.connected || srv.phase === 'ended') && this.voiceChat?.isJoined) {
+      void this.voiceChat.leave();
+    }
     this.gamePack = srv.gamePack;
     if (srv.connected && srv.phase === 'fighting') {
       if (this.mode !== 'server_arena') {
@@ -2993,7 +3037,7 @@ class PalmStrikeScript extends xb.Script {
       this._scratchA.set(f.x, 0, f.z);
       rPos.lerp(this._scratchA, damp);
       rig.root.position.copy(rPos);
-      rig.root.rotation.y = f.yaw;
+      rig.root.rotation.y = lerpAngle(rig.root.rotation.y, f.yaw, damp);
       rig.root.visible = !f.ko;
       const anim: FighterAnimState = f.ko
         ? 'ko'
@@ -3032,7 +3076,11 @@ class PalmStrikeScript extends xb.Script {
       this._scratchA.set(selfFighter.x, 0, selfFighter.z);
       this.playerPos.lerp(this._scratchA, damp);
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.rotation.y = selfFighter.yaw;
+      this.playerRig.root.rotation.y = lerpAngle(
+        this.playerRig.root.rotation.y,
+        selfFighter.yaw,
+        damp,
+      );
       this.playerRig.root.visible = !selfFighter.ko;
       this.playerHp = selfFighter.hp;
       this.playerChi = selfFighter.chi;

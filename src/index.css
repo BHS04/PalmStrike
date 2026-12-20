@@ -2174,6 +2174,7 @@ canvas {
 .ps-studio-card {
   width: min(640px, 100%);
   max-height: calc(100vh - 36px);
+  max-height: calc(100dvh - 36px);
   overflow-y: auto;
   background: #141115;
   border: 1px solid rgba(232, 194, 114, 0.38);
@@ -2484,6 +2485,7 @@ canvas {
 .ps-roster-card {
   width: min(760px, 100%);
   max-height: calc(100vh - 34px);
+  max-height: calc(100dvh - 34px);
   overflow-y: auto;
   background: #141115;
   border: 1px solid rgba(232, 194, 114, 0.42);
@@ -5113,5 +5115,53 @@ canvas {
 
   .ps-settings-footer #ps-cal-done {
     width: 100%;
+  }
+}
+
+
+/* Room voice chat controls */
+.ps-voice-control {
+  position: absolute;
+  right: max(12px, env(safe-area-inset-right));
+  top: max(112px, calc(env(safe-area-inset-top) + 96px));
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+  max-width: min(92vw, 420px);
+  pointer-events: auto;
+}
+
+.ps-voice-control .ps-dock-btn {
+  min-height: 36px;
+  min-width: 44px;
+  background: rgba(10, 8, 12, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.ps-voice-control .ps-dock-btn[hidden] {
+  display: none;
+}
+
+.ps-voice-status {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: #b9c6d5;
+  text-shadow: 0 1px 4px #000;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.ps-voice-status[data-state='live'] { color: var(--ps-jade); }
+.ps-voice-status[data-state='muted'] { color: var(--ps-gold-bright); }
+.ps-voice-status[data-state='error'] { color: #ff8a80; }
+
+@media (max-width: 640px) {
+  .ps-voice-control {
+    top: auto;
+    bottom: max(96px, calc(env(safe-area-inset-bottom) + 84px));
   }
 }
